@@ -34,7 +34,7 @@ jobs:
           ../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true
           cat copy_trade.txt
           grep -q "Mode: debug" copy_trade.txt
-          grep -q "EOFError" copy_trade.txt
+          grep -q "api.schwabapi.com/v1/oauth/authorize" copy_trade.txt
           echo | ../dist/check_composer.exe > check.txt 2>&1
           cat check.txt
           grep -q "Could not read Composer" check.txt
