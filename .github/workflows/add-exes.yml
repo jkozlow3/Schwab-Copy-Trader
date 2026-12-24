@@ -1,0 +1,33 @@
+name: Add tested exes to the pull request (one-off)
+
+on:
+  push:
+    branches: [claude/project-thread-rr1x9g]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: copy-trader-windows
+          path: windows
+          run-id: 51589127920
+          github-token: ${{ github.token }}
+      - name: Verify and commit
+        run: |
+          cd windows
+          printf '%s\n' \
+            'e943be6e53570a368d38eba60a1178c2f30753f8b245bf273a8626ee45be5198  check_composer.exe' \
+            '2b9d2378bc5a59832aa727db2ff34b3348e405535788aa7b017a42546a121157  copy_trade.exe' | sha256sum -c
+          ls -l
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f copy_trade.exe check_composer.exe
+          git commit -m "Add compiled Windows programs"
+          git push
