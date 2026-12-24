@@ -10,7 +10,8 @@ load_dotenv()
 logger = setup_logger('composer_api', 'logs/composer.log')
 
 # --- Config (override via .env as needed) ---
-COMPOSER_API_BASE    = "https://stagehand-api.composer.trade/api/v1"
+# Composer only accepts API keys on its public gateway (since Dec 2026). See https://api.composer.trade/docs/
+COMPOSER_API_BASE    = "https://api.composer.trade/api/v0.1"
 COMPOSER_API_KEY     = os.getenv("COMPOSER_API_KEY", "").strip()
 COMPOSER_API_SECRET  = os.getenv("COMPOSER_API_SECRET", "").strip()  # the token string after "Bearer "
 COMPOSER_ACCOUNT_NUM = os.getenv("COMPOSER_ACCOUNT_NUM", "").strip()

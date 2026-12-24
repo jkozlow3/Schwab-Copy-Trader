@@ -1,0 +1,48 @@
+name: Build Windows exe
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # The pinned numpy and pandas have no ready-made Python 3.13 packages
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -c requirements.txt alpaca-py schwab-py httpx python-dotenv PyYAML pyinstaller==6.11.1
+      - name: Build
+        run: |
+          pyinstaller --onefile --console --collect-data tzdata copy_trade.py
+          pyinstaller --onefile --console check_composer.py
+      - name: Check that both programs start
+        shell: bash
+        run: |
+          mkdir smoke && cd smoke
+          # Debug mode with no keys: copy_trade.exe stops at the Schwab login prompt
+          sed -e "s/^HOSTING_ENV.*/HOSTING_ENV = 'cloud'/" -e "s/^COMPOSER_API_KEY.*/COMPOSER_API_KEY = 'not-a-real-key'/" \
+              -e "s/^COMPOSER_API_SECRET.*/COMPOSER_API_SECRET = 'not-a-real-secret'/" ../example.env > .env
+          ../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true
+          cat copy_trade.txt
+          grep -q "Mode: debug" copy_trade.txt
+          grep -q "api.schwabapi.com/v1/oauth/authorize" copy_trade.txt
+          echo | ../dist/check_composer.exe > check.txt 2>&1
+          cat check.txt
+          grep -q "Could not read Composer" check.txt
+      - name: Checksums
+        shell: bash
+        run: sha256sum dist/*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: copy-trader-windows
+          path: dist/*.exe
+          if-no-files-found: error
