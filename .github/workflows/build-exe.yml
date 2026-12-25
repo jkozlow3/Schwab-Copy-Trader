@@ -19,11 +19,13 @@ jobs:
           # The pinned numpy and pandas have no ready-made Python 3.13 packages
           python-version: "3.12"
       - name: Install dependencies
-        run: pip install -c requirements.txt alpaca-py schwab-py httpx python-dotenv PyYAML pyinstaller==6.11.1
+        run: pip install -c requirements.txt alpaca-py schwab-py httpx python-dotenv PyYAML pyinstaller==6.11.1 pytest
+      - name: Test with pretend brokers
+        run: python -m pytest -q tests
       - name: Build
         run: |
           pyinstaller --onefile --console --collect-data tzdata copy_trade.py
-          pyinstaller --onefile --console check_composer.py
+          pyinstaller --onefile --console --collect-data tzdata check_setup.py
       - name: Check that both programs start
         shell: bash
         run: |
@@ -35,9 +37,9 @@ jobs:
           cat copy_trade.txt
           grep -q "Mode: debug" copy_trade.txt
           grep -q "api.schwabapi.com/v1/oauth/authorize" copy_trade.txt
-          echo | ../dist/check_composer.exe > check.txt 2>&1
+          echo | ../dist/check_setup.exe > check.txt 2>&1
           cat check.txt
-          grep -q "Could not read Composer" check.txt
+          grep -q "Could not read Alpaca" check.txt
       - name: Checksums
         shell: bash
         run: sha256sum dist/*.exe

@@ -1,13 +1,15 @@
 from schwab.orders.equities import equity_buy_market, equity_sell_market
 from logger_config import setup_logger
+from authlib.common.errors import AuthlibBaseError
 from schwab.auth import easy_client, client_from_manual_flow, client_from_token_file
 from dotenv import load_dotenv
 from schwab.utils import Utils
 from pprint import pformat
+from datetime import datetime, time, timedelta, timezone
 from enum import Enum
 import httpx
+import json
 import math
-import time
 import os
 
 # Load environment variables from .env file
@@ -54,7 +56,41 @@ match os.getenv("SHARE_ROUND").lower():
 SELL_TIMEOUT = int(os.getenv("SELL_TIMEOUT"))
 # Order timeout
 ORDER_WAIT = int(os.getenv("ORDER_WAIT"))
+# Shortest time to wait for sells to fill before giving up on an account
+MIN_SELL_WAIT = 60
+# Order statuses that will not change anymore
+FINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "REPLACED"}
+# Schwab sign-ins last 7 days. The library asks for a new one half a day earlier when HOSTING_ENV is local.
+SIGN_IN_DAYS = 7
 # --------------------------------------
+
+class SignInRejected(Exception):
+    """Schwab no longer accepts the saved sign-in"""
+
+class OrderListRefused(Exception):
+    """Schwab won't list the account's orders, and asking again won't help"""
+
+class NothingToTrade(Exception):
+    """The account is left out on purpose, this isn't a failure"""
+
+class AccountStopped(Exception):
+    """Trading the account again today could repeat an order, so a person has to look at it"""
+
+def sign_in_age_days():
+    """Days since the last Schwab sign-in, or None if there is no usable saved sign-in"""
+    try:
+        with open(os.getenv("TMP_TOKEN_PATH")) as file:
+            created = json.load(file)["creation_timestamp"]
+        return (datetime.now().timestamp() - created) / 86400
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+def needs_sign_in() -> bool:
+    """True if create_client() will stop and wait for a person to sign in"""
+    if not os.path.exists(os.getenv("TMP_TOKEN_PATH")):
+        return True
+    age = sign_in_age_days()
+    return os.getenv("HOSTING_ENV").lower().strip() != "cloud" and age is not None and age >= SIGN_IN_DAYS - 0.5
 
 def create_client():
     """Simple function to create a client to use
@@ -93,23 +129,36 @@ def read_in_accounts() -> set:
     return accounts
 
 class schwab_client:
-    def __init__(self) -> None:
-        self.c = create_client()
+    def __init__(self, client=None) -> None:
+        self.c = client or create_client()
+        # The default of 30 seconds is too long when there are only minutes left to trade
+        self.c.set_timeout(15.0)
 
-    def is_token_valid(self) -> bool:
-        """Used to check if token is valid
+    def check_sign_in(self) -> None:
+        """Raises unless Schwab accepts the saved sign-in"""
+        try:
+            resp = self.c.get_account_numbers()
+        except AuthlibBaseError as e:
+            raise SignInRejected(f"Schwab did not accept the saved sign-in: {e}") from e
+        if resp.status_code == httpx.codes.UNAUTHORIZED:
+            raise SignInRejected("Schwab did not accept the saved sign-in")
+        if resp.status_code != httpx.codes.OK:
+            raise Exception(f"Schwab answered with error {resp.status_code}")
+        logger.info("-- Token was found to be active ---")
+
+    def market_close(self, day):
+        """Ask Schwab when the stock market closes on a day
 
         Returns:
-            bool: True/False on if token is still valid
+            datetime/None: closing time, or None if the market is closed all day
         """
-        resp = self.c.get_account_numbers()
-        
-        if resp.status_code == httpx.codes.OK:
-            logger.info("-- Token was found to be active ---")
-            return True
-        
-        logger.info("!!! Token was found to be not active !!!")
-        return False
+        resp = self.c.get_market_hours([self.c.MarketHours.Market.EQUITY], date=day)
+        if resp.status_code != httpx.codes.OK:
+            raise Exception(f"Schwab answered with error {resp.status_code}")
+        hours = next(iter(resp.json()["equity"].values()))
+        if hours["isOpen"] is False:
+            return None
+        return datetime.fromisoformat(hours["sessionHours"]["regularMarket"][-1]["end"])
 
     def access_to_expected_accounts(self) -> bool:
         """Used to check if expected accounts are returned
@@ -262,7 +311,7 @@ class schwab_client:
         
         if account_total < 1.0:
             logger.error("!!! Account has to low of a balance !!!")
-            raise Exception("!!! Account has to low of a balance !!!")
+            raise NothingToTrade("the balance is too low")
         
         logger.info(f"\nAccount Total: {account_total} Trading with: {TRADE_WITH}% Padding: {PADDING}\nCalculated Trade Value: {round(account_total * (TRADE_WITH/100) - PADDING, 2)}\nCalculation: (Account Total * (Trading With/100) - Padding) Rounded to two decimals")
         return round(account_total * (TRADE_WITH/100) - PADDING, 2)
@@ -301,7 +350,10 @@ class schwab_client:
         
         ticker_quotes = {key for key in percentages.keys()}
         ticker_quotes.remove("checksum")
-        ticker_data = self.get_quotes(ticker_quotes)
+        # Nothing to look up when the source is all cash
+        ticker_data = self.get_quotes(ticker_quotes) if ticker_quotes else {}
+        if ticker_data is False:
+            raise Exception("Schwab did not return quotes")
         
         buy_amounts = {}
         quotes = {}
@@ -324,153 +376,222 @@ class schwab_client:
         
         return buy_amounts
 
-    def check_orders_for_completion(self, account_num: str, orders: list):
-        """Used to check for orders
-
-        Args:
-            account_hash (str): hash of account to interact with
-        """
-        account_hash = self.get_account_hash(account_num)
-        
-        if account_hash is None:
-            return False
-        
-        order_details = []
-        for order in orders:
-            order_details.append(self.c.get_order(order, account_hash).json())
-        
-        for order in order_details:
-            if order["status"] != "FILLED":
-                return False
-            
-        return True
-
-    def sell_tickers(self, account_num: int, tickers: dict):
-        """Used to sell tickers
+    def work_out_orders(self, account_num: int, new: dict):
+        """Compare the account to the wanted holdings
 
         Args:
             account_num (int): account number
-            tickers (dict): dictionary of tickers to sell
+            new (dict): wanted number of shares per ticker
+
+        Returns:
+            tuple: (shares to sell per ticker, shares to buy per ticker)
         """
-        account_hash = self.get_account_hash(account_num)
-        
-        if account_hash is None:
-            return False
-        
-        orders = []
-        for ticker, quantity in tickers.items():
-            if quantity == 0:
-                logger.info(f"!!! Skipping {ticker} as quantity is 0 !!!")
-                continue
-            logger.info(f"!!! Selling {quantity} of {ticker} !!!")
-            orders.append(Utils(self.c, account_hash).extract_order_id(self.c.place_order(account_hash, equity_sell_market(symbol=ticker, quantity=quantity).build())))
-        
-        return orders
-
-    def buy_tickers(self, account_num: int, tickers: dict):
-        """Used to buy tickers
-
-        Args:
-            account_num (int): account number
-            tickers (dict): dictionary of tickers to buy
-        """
-        account_hash = self.get_account_hash(account_num)
-        
-        if account_hash is None:
-            return False
-        
-        orders = []
-        for ticker, quantity in tickers.items():
-            if quantity == 0:
-                logger.info(f"!!! Skipping {ticker} as quantity is 0 !!!")
-                continue
-            logger.info(f"!!! Buying {quantity} of {ticker} !!!")
-            orders.append(Utils(self.c, account_hash).extract_order_id(self.c.place_order(account_hash, equity_buy_market(symbol=ticker, quantity=quantity).build())))
-        
-        return
-
-    def buy_tickers_for_the_day(self, account_num: int, tickers: dict):
-        """Buy orders for the day based on alpaca changes
-
-        Args:
-            account_hash (str): hash of account to interact with
-            tickers (dict): Dictionary of new tickers to buy
-        """
-
         old = self.get_current_holdings(account_num)
-        new = tickers
         logger.info(f"=== Old Holdings ===\n{pformat(old)}")
         logger.info(f"=== New Holdings ===\n {pformat(new)}")
-        
-        added_keys = {key: new[key] for key in new if key not in old}
-        removed_keys = {key: old[key] for key in old if key not in new}
-        changed_keys = {key: {'old': old[key], 'new': new[key]} for key in old if key in new and old[key] != new[key]}
-        
-        differences = {
-            "added": added_keys,
-            "removed": removed_keys,
-            "changed": changed_keys
-        }
-        logger.info(f"=== Differences between old and new holdings ===\n{pformat(differences)}")
-        # Log the orders submitted for sells
-        # Execute sell orders
-        
-        for key in changed_keys:
-            new = changed_keys[key]["new"]
-            old = changed_keys[key]["old"]
-            logger.info("Adjusting added/removed keys")
-            if new > old:
-                logger.info(f"Adding {key} to added keys old holdings: {old} new holdings: {new}")
-                if added_keys.get(key) is not None:
-                    added_keys[key] += new - old
-                else:
-                    added_keys[key] = new - old
-            elif new < old:
-                logger.info(f"Adding {key} to removed keys old holdings: {old} new holdings: {new}")
-                if removed_keys.get(key) is not None:
-                    removed_keys[key] += old - new
-                else:
-                    removed_keys[key] = old - new
-        
-        adjusted_differences = {
-            "added": added_keys,
-            "removed": removed_keys
-        }
-        
-        logger.info(f"=== (Adjusted) Differences between old and new holdings ===\n{pformat(adjusted_differences)}")
-        
+
+        changes = {key: new.get(key, 0) - old.get(key, 0) for key in {**old, **new}}
+        sells = {key: -change for key, change in changes.items() if change < 0}
+        buys = {key: change for key, change in changes.items() if change > 0}
+        logger.info(f"=== Differences between old and new holdings ===\nSell: {pformat(sells)}\nBuy: {pformat(buys)}")
+        return sells, buys
+
+    def get_todays_orders(self, account_hash: str, clock) -> list:
+        """All orders entered in the account since midnight New York time"""
+        midnight = datetime.combine(clock.today, time(), tzinfo=clock.now().tzinfo)
+        resp = self.c.get_orders_for_account(
+            account_hash,
+            # The library sends this as it is and labels it UTC. Without an end time it asks up to now.
+            from_entered_datetime=midnight.astimezone(timezone.utc))
+        if resp.status_code in (400, 403, 404):
+            raise OrderListRefused(f"Schwab refused to list today's orders ({resp.status_code})")
+        if resp.status_code != httpx.codes.OK:
+            raise Exception(f"Could not read today's orders, Schwab answered with error {resp.status_code}")
+        return resp.json()
+
+    # ---------------------------------
+    # Placing orders. Each order is a dict that is saved to disk around every step. Its "state" is:
+    #   planned      not sent yet
+    #   sending      about to be sent, or sent without having seen the answer
+    #   sent         Schwab accepted it and gave it an id
+    #   filled       done
+    #   failed       rejected, cancelled or expired
+    #   unconfirmed  sent without an answer, and Schwab doesn't list it. Never sent again.
+
+    def find_order(self, account_hash: str, order: dict, side: str, claimed: set, clock) -> bool:
+        """Look for an order whose answer we never got. Fills in its id if Schwab has it."""
+        for attempt in range(4):
+            if attempt:
+                clock.sleep(3)
+            for found in self.get_todays_orders(account_hash, clock):
+                leg = found["orderLegCollection"][0]
+                if (leg["instruction"] == side and leg["instrument"]["symbol"] == order["symbol"]
+                        and leg["quantity"] == order["quantity"] and found["orderId"] not in claimed):
+                    order.update(state="sent", id=found["orderId"])
+                    return True
+        order.update(state="unconfirmed", note="sent, but Schwab doesn't list it")
+        return False
+
+    def send_order(self, account_hash: str, order: dict, side: str, plan: dict, state, clock) -> None:
+        """Send an order unless it was sent before. Raises only if it is certain that nothing was sent,
+        or if Schwab can't be asked right now. Either way it's safe to call this again."""
+        if order["state"] == "planned":
+            if clock.seconds_left() <= 0:
+                raise AccountStopped("the market closed before all orders were sent")
+            logger.info(f"!!! {side} {order['quantity']} of {order['symbol']} !!!")
+            order["state"] = "sending"
+            try:
+                state.save()
+            except OSError:
+                order["state"] = "planned"
+                raise
+            build = equity_sell_market if side == "SELL" else equity_buy_market
+            try:
+                resp = self.c.place_order(account_hash, build(symbol=order["symbol"], quantity=order["quantity"]).build())
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, AuthlibBaseError):
+                # These happen before the order leaves this computer
+                order["state"] = "planned"
+                state.save_quietly()
+                raise
+            except Exception as e:
+                logger.error(f"No answer for {side} {order['symbol']}, checking with Schwab: {e!r}")
+            else:
+                if resp.status_code == httpx.codes.TOO_MANY_REQUESTS:
+                    order["state"] = "planned"
+                    state.save_quietly()
+                    raise Exception("Schwab is limiting requests")
+                if 400 <= resp.status_code < 500:
+                    logger.error(f"!!! {side} {order['symbol']} refused: {resp.status_code} {resp.text} !!!")
+                    order.update(state="failed", note=f"refused by Schwab ({resp.status_code}) {resp.text[:200]}")
+                elif resp.is_success:
+                    order_id = Utils(self.c, account_hash).extract_order_id(resp)
+                    if order_id is not None:
+                        order.update(state="sent", id=order_id)
+                # Any other answer, such as a server error, leaves it open whether the order went through
+
+        if order["state"] == "sending":
+            claimed = {o["id"] for o in plan["sells"] + plan["buys"] if o["id"]}
+            self.find_order(account_hash, order, side, claimed, clock)
+        state.save_quietly()
+
+    def refresh_orders(self, account_hash: str, orders: list) -> bool:
+        """Update orders from Schwab. Returns True once none of them is still open."""
+        for order in orders:
+            if order["state"] != "sent":
+                continue
+            try:
+                resp = self.c.get_order(order["id"], account_hash)
+                if resp.status_code != httpx.codes.OK:
+                    continue
+                details = resp.json()
+            except (httpx.HTTPError, AuthlibBaseError, ValueError) as e:
+                logger.error(f"Could not check order {order['id']}: {e!r}")
+                continue
+            if details["status"] == "FILLED":
+                order["state"] = "filled"
+            elif details["status"] in FINAL_STATUSES:
+                reason = details.get("statusDescription") or ""
+                order.update(state="failed", note=f"{details['status'].lower()} with "
+                             f"{details.get('filledQuantity', 0):g} filled. {reason}".strip())
+        return all(order["state"] != "sent" for order in orders)
+
+    def wait_for_sells(self, account_hash: str, sells: list, state, clock) -> None:
+        """Returns once every sell is filled, raises AccountStopped if that doesn't happen"""
+        limit = min(max(SELL_TIMEOUT, MIN_SELL_WAIT), clock.seconds_left() - ORDER_WAIT)
+        end = clock.now() + timedelta(seconds=limit)
+        while not (done := self.refresh_orders(account_hash, sells)) and clock.now() < end:
+            logger.info("Checking for sell orders completion")
+            clock.sleep(1)
+        if not done:
+            logger.error("!!! Aborting Sell Orders !!!")
+            for order in sells:
+                if order["state"] == "sent":
+                    try:
+                        self.c.cancel_order(order["id"], account_hash)
+                    except (httpx.HTTPError, AuthlibBaseError) as e:
+                        logger.error(f"Could not cancel order {order['id']}: {e!r}")
+            # A sell can still fill while it's being cancelled
+            for _ in range(5):
+                clock.sleep(1)
+                if self.refresh_orders(account_hash, sells):
+                    break
+        state.save_quietly()
+        if any(order["state"] != "filled" for order in sells):
+            raise AccountStopped("not every sell was filled, so nothing was bought")
+
+    def trade_account(self, account_num: str, percentages: dict, state, clock) -> None:
+        """Bring one account in line with the percentages, at most once a day.
+
+        Safe to call again after any error, also after a restart: it continues where it stopped.
+
+        Args:
+            account_num (str): account number
+            percentages (dict): Percentage breakdown of the source account
+            state (DailyState): today's record
+            clock (MarketClock): today's trading hours
+        """
+        account = state.data["accounts"][account_num]
+        account_hash = self.get_account_hash(account_num)
+        if account_hash is None:
+            raise Exception("Schwab does not list this account")
+
+        if "sells" not in account:
+            # The accounts are only used for copying, so any order today means today's trades were already sent
+            try:
+                todays_orders = self.get_todays_orders(account_hash, clock)
+            except OrderListRefused as e:
+                # This is only a second check, today.json already shows that nothing was sent
+                logger.error(e)
+                account["warning"] = str(e)
+                todays_orders = []
+            placed = [order for order in todays_orders
+                      if order["status"] not in FINAL_STATUSES or order["status"] == "FILLED" or order.get("filledQuantity")]
+            if placed and MODE is Modes.LIVE:
+                raise AccountStopped("Schwab already lists orders from today in this account, so no more were sent")
+
+            sells, buys = self.work_out_orders(account_num, self.breakdown_account_by_quotes(account_num, dict(percentages)))
+            if clock.seconds_left() < ORDER_WAIT + 5:
+                raise AccountStopped("too little time was left before the market close")
+            for name, orders in (("sells", sells), ("buys", buys)):
+                account[name] = [{"symbol": symbol, "quantity": quantity, "state": "planned", "id": None, "note": ""}
+                                 for symbol, quantity in orders.items()]
+            account["status"] = "trading"
+
         if MODE is Modes.DEBUG:
             logger.info("!!! Debug Mode Skipping Buy/Sell Orders !!!")
-        elif MODE is Modes.LIVE:
-            count = SELL_TIMEOUT
-            
-            sell_orders = self.sell_tickers(account_num, removed_keys)
-            if sell_orders is not None:
-                logger.info(f"!!! Sell Order IDs: {pformat(sell_orders)} !!!")
-                while self.check_orders_for_completion(account_num, sell_orders) is False:
-                    if count == 0:
-                        logger.error("!!! Aborting Sell Orders !!!")
-                        print("!!! Aborting Sell Orders !!!")
-                        for order in sell_orders:
-                            self.c.cancel_order(order, self.get_account_hash(account_num))
-                        raise Exception(f"!!! Failed to complete sell orders in under {SELL_TIMEOUT} seconds !!!")
-                    count -= 1
-                    logger.info("Checking for sell orders completion")
-                    time.sleep(1)
+            account["status"] = "ok"
+            return
+
+        for order in account["sells"]:
+            self.send_order(account_hash, order, "SELL", account, state, clock)
+        if account["sells"]:
+            self.wait_for_sells(account_hash, account["sells"], state, clock)
             logger.info("--- Sell Orders Completed ---")
-            
-            logger.info(f"--- Going to sleep for {ORDER_WAIT} between orders ---")
-            time.sleep(ORDER_WAIT)
-            
-            logger.info("--- Starting Buy Orders ---")
-            buy_orders = self.buy_tickers(account_num, added_keys)
-            if buy_orders is not None:
-                logger.info(f"!!! Buy Order IDs: {pformat(buy_orders)} !!!")
-                while self.check_orders_for_completion(account_num, buy_orders) is False:
-                    logger.info("Checking for buy orders completion")
-                    time.sleep(1)
-        else:
-            pass
+            if account["buys"]:
+                logger.info(f"--- Going to sleep for {ORDER_WAIT} between orders ---")
+                clock.sleep(min(ORDER_WAIT, clock.seconds_left() - 5))
+
+        logger.info("--- Starting Buy Orders ---")
+        for order in account["buys"]:
+            self.send_order(account_hash, order, "BUY", account, state, clock)
+        account["status"] = "placed"
+        state.save_quietly()
+
+    def confirm_account(self, account_num: str, state, clock) -> bool:
+        """Check the buys of an account. Returns True once they are all settled one way or the other."""
+        account = state.data["accounts"][account_num]
+        account_hash = self.get_account_hash(account_num)
+        for order in account["buys"]:
+            if order["state"] == "unconfirmed":
+                claimed = {o["id"] for o in account["sells"] + account["buys"] if o["id"]}
+                self.find_order(account_hash, order, "BUY", claimed, clock)
+        if not self.refresh_orders(account_hash, account["buys"]):
+            return False
+        account["status"] = "ok" if all(o["state"] == "filled" for o in account["buys"]) else "failed"
+        if account["status"] == "failed":
+            account["error"] = "not every buy was filled"
+        state.save_quietly()
+        return True
 
 if __name__ == '__main__':
     pass

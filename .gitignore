@@ -10,3 +10,8 @@ tmp_token
 copy_trade.spec
 *.exe
 *.zip
+today.json*
+saved_pos.yaml.tmp
+copy_trade.lock
+sign_in_alert.txt
+.pytest_cache
