@@ -39,6 +39,13 @@ def only_email(world):
 
 # --------------------------------- Trading days
 
+def test_position_sold_to_cash_is_a_change(world):
+    """Nothing else changed, and the source doesn't list the cash"""
+    save(composer(SPY=100.0, UVXY=50.0))
+    assert run()
+    assert world.schwab.sent() == SWITCH
+
+
 def test_change_is_copied_to_every_account(world):
     save(composer(UVXY=100.0))
     assert run()
@@ -135,11 +142,47 @@ def test_schwab_down_until_the_close(world):
 
 
 @pytest.mark.parametrize("answer", [AuthlibBaseError("refresh_token_authentication_error"), 401])
-def test_refused_sign_in_is_reported_right_away(world, answer):
+def test_refused_sign_in_is_reported_at_the_close(world, answer):
     world.schwab.outages = [answer] * 1000
     assert not run()
-    assert "FAILURE - sign in to Schwab again" in only_email(world)[0]
-    assert world.time.strftime("%H:%M") == "15:56"
+    subject, body = only_email(world)
+    assert "FAILURE" in subject and "Please sign in to Schwab again" in body
+    assert world.time.strftime("%H:%M") == "16:00"
+
+
+def test_sign_in_that_was_refused_by_mistake(world):
+    world.schwab.outages = [AuthlibBaseError("temporarily_unavailable")] * 5
+    assert run()
+    assert world.schwab.sent() == SWITCH
+
+
+@pytest.mark.parametrize("day, hour, wait, emails", [(28, 15, 240, 1), (28, 18, 900, 1), (24, 15, 900, 1), (26, 15, 900, 0)])
+def test_unattended_sign_in_screen_is_reported_and_closed(world, monkeypatch, day, hour, wait, emails):
+    class Closed(BaseException):
+        pass
+
+    class Timer:
+        """Fires as soon as the sign-in screen is showing"""
+        def __init__(self, seconds, function, args):
+            assert seconds == wait
+            self.fire = lambda: function(*args)
+
+        def start(self):
+            world.connect = self.fire
+
+        def cancel(self):
+            pass
+
+    def leave(code):
+        raise Closed
+
+    monkeypatch.setattr(copy_trade.threading, "Timer", Timer)
+    monkeypatch.setattr(copy_trade.os, "_exit", leave)
+    world.time = world.time.replace(day=day, hour=hour)
+    with pytest.raises(Closed):
+        copy_trade.main()
+    assert len(world.emails) == emails
+    assert all("FAILURE" in subject and "waiting for you to sign in" in body for subject, body in world.emails)
 
 
 # --------------------------------- Backup source

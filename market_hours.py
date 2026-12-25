@@ -46,6 +46,10 @@ class MarketHours:
     def closed_all_day(self) -> bool:
         return self._today() is None
 
+    def seconds_until_close(self) -> float:
+        """0 if the market won't open again today"""
+        return 0 if self.is_over() else (self._today()[1] - self.now()).total_seconds()
+
     def is_over(self) -> bool:
         """The market won't open again today"""
         hours = self._today()

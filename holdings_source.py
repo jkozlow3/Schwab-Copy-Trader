@@ -77,9 +77,10 @@ def check_for_change() -> bool:
         with open(SAVED_POS_FILE, 'r') as file:
             saved_pos = yaml.safe_load(file)
         
-        if saved_pos["assets"] and not cur_positions["assets"]:
-            logger.info("\n===\n!!! Changes Detected !!!\nThe source account is all cash\n===")
-            return True
+        for asset in saved_pos["assets"]:
+            if asset not in cur_positions["assets"]:
+                logger.info(f"\n===\n!!! Changes Detected !!!\nNo longer held: {asset}\nOld Holdings: \n{pformat(saved_pos)}\nNew Holdings: \n{pformat(cur_positions)}\n===")
+                return True
 
         for asset, qty in cur_positions["assets"].items():
             if asset not in saved_pos["assets"]:

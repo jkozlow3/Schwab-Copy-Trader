@@ -6,6 +6,7 @@ from report import send_report, send_trade_report
 from dotenv import load_dotenv
 from copy import deepcopy
 import multiprocess
+import threading
 import time
 import sys
 import os
@@ -28,17 +29,42 @@ CHANGE_WAIT = int(os.getenv('CHANGE_WAIT'))
 QUIT_AFTER_TRADE = True if os.getenv('QUIT_AFTER_TRADE').lower() == "true" else False
 # --------------------------------------
 
-# How many times in a row Schwab may refuse the sign-in before we give up
-SIGN_IN_TRIES = 3
+# How many seconds a sign-in may take when the market has already closed
+LATE_SIGN_IN_SECONDS = 15 * 60
 
-def connect(schwab_conn):
+def give_up_sign_in(market):
+    """Runs beside the sign-in screen, which waits for a person and can't be interrupted in another way.
+    Nothing has been traded yet at that point."""
+    logger.error("Nobody signed in to Schwab, closing")
+    try:
+        if not market.closed_all_day():
+            send_report("FAILURE - no orders were sent",
+                        "The copy trader was still waiting for you to sign in to Schwab.\nNo orders were sent.")
+        # The browser sign-in has a helper process that would keep its port busy tomorrow
+        for process in multiprocess.active_children():
+            process.terminate()
+    finally:
+        os._exit(1)
+
+def sign_in(market):
+    """Connect to Schwab, which shows the sign-in screen if there is no valid sign-in"""
+    timer = threading.Timer(market.seconds_until_close() or LATE_SIGN_IN_SECONDS, give_up_sign_in, [market])
+    timer.daemon = True
+    if QUIT_AFTER_TRADE:
+        timer.start()
+    try:
+        return schwab_client()
+    finally:
+        timer.cancel()
+
+def connect(schwab_conn, market):
     """Steps before trading that only need Schwab. Raises if one fails, then it's safe to try again.
 
     Returns:
         schwab_client/None: None if Schwab doesn't accept the sign-in
     """
     if schwab_conn is None:
-        schwab_conn = schwab_client()
+        schwab_conn = sign_in(market)
     if schwab_conn.is_token_valid() is False:
         return None
     try:
@@ -59,7 +85,6 @@ def main():
     schwab_conn = None
     # Knows the usual hours until Schwab is connected
     market = MarketHours()
-    refused = 0
     failed_account = set()
     while True:
         if len(failed_account) > 0:
@@ -70,19 +95,14 @@ def main():
         error = None
         todays_perctanges = None
         try:
-            conn = connect(schwab_conn)
+            conn = connect(schwab_conn, market)
             if conn is None:
                 logger.error("\n!!! Invalid Token !!!\n")
                 print("Invalid Token")
                 error = "Schwab did not accept the sign-in. Please sign in to Schwab again"
                 schwab_conn = None
-                refused += 1
-                if refused >= SIGN_IN_TRIES:
-                    send_report("FAILURE - sign in to Schwab again", f"{error}.\nNo orders were sent.")
-                    if QUIT_AFTER_TRADE:
-                        close_program(False)
             else:
-                schwab_conn, refused, market = conn, 0, conn.market
+                schwab_conn, market = conn, conn.market
 
                 if market.closed_all_day() and QUIT_AFTER_TRADE and MODE is Modes.LIVE:
                     print("The market is closed today")
