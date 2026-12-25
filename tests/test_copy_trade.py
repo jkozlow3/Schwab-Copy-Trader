@@ -76,6 +76,20 @@ def test_all_cash_source_sells_everything(world, cash):
     assert "SUCCESS" in only_email(world)[0]
 
 
+def test_blank_answer_uses_the_backup_and_never_sells_everything(world, monkeypatch):
+    import composer_api
+
+    def blank(path):
+        return {"holdings": []} if path.endswith("holding-stats") else {"total_cash": 30.0, "portfolio_value": 5000.0}
+
+    monkeypatch.setattr(composer_api, "_get", blank)
+    save(composer(UVXY=100.0))
+    world.composer = lambda: composer_api.get_account_data("abc")
+    assert run()
+    assert world.schwab.sent() == [("SELL", "UVXY", 100), ("BUY", "TQQQ", 20)]
+    assert "Copied from: Alpaca" in only_email(world)[1]
+
+
 def test_nothing_to_order_is_a_success(world):
     world.composer = composer(UVXY=100.0)
     assert run()

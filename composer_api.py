@@ -19,6 +19,7 @@ COMPOSER_ACCOUNT_NUM = os.getenv("COMPOSER_ACCOUNT_NUM", "").strip()
 # Endpoints
 ACCOUNTS_PATH              = "/accounts/list"                       
 ACCOUNT_HOLDINGS_PATH_TMPL = "/portfolio/accounts/{account_uuid}/holding-stats" 
+ACCOUNT_TOTALS_PATH_TMPL   = "/portfolio/accounts/{account_uuid}/total-stats"
 SYMPHONY_PATH_TMPL         = "/symphonies/{symphony_id}"       
 
 def _get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
@@ -85,7 +86,19 @@ def get_account_data(account_uuid: str):
     positions = data.get("holdings")
     if not isinstance(positions, list):
         raise RuntimeError(f"Unexpected payload for account holdings: {type(positions)}")
-    return _normalize_positions_to_percentages(positions)
+    percentages = _normalize_positions_to_percentages(positions)
+    if not percentages["assets"]:
+        _require_all_cash(account_uuid)
+    return percentages
+
+def _require_all_cash(account_uuid: str) -> None:
+    """Everything in Schwab gets sold if the source is all cash, so an answer without holdings isn't enough.
+    Raises unless the account totals say so too."""
+    totals = _get(ACCOUNT_TOTALS_PATH_TMPL.format(account_uuid=account_uuid))
+    # portfolio_value is stocks and cash together. A missing number raises as well.
+    cash, value = float(totals["total_cash"]), float(totals["portfolio_value"])
+    if cash <= 0 or abs(value - cash) > 1:
+        raise RuntimeError(f"Composer listed no holdings, but the account isn't all cash (value {value}, cash {cash})")
 
 def get_symphony_percentages(symphony_id: str):
     """Pull a single symphony definition and convert its weights to percentages.

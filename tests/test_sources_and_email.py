@@ -23,6 +23,37 @@ def test_composer_cash_in_symphonies_is_kept():
     assert composer_api._normalize_positions_to_percentages(rows)["percentages"]["$USD"] == 10.0
 
 
+def fake_composer(monkeypatch, holdings, totals):
+    answers = {"/portfolio/accounts/abc/holding-stats": {"holdings": holdings},
+               "/portfolio/accounts/abc/total-stats": totals}
+    monkeypatch.setattr(composer_api, "_get", answers.__getitem__)
+
+
+NOT_IN_A_SYMPHONY = {"symbol": "SPY", "asset_class": "EQUITIES", "symphony": None}
+SPARE_CASH = {"symbol": "$USD", "asset_class": "CASH", "symphony": None}
+
+
+@pytest.mark.parametrize("holdings", [[], [SPARE_CASH]])
+def test_composer_all_cash(monkeypatch, holdings):
+    fake_composer(monkeypatch, holdings, {"total_cash": 5000.0, "portfolio_value": 5000.0})
+    assert composer_api.get_account_data("abc")["percentages"] == {"checksum": 0.0}
+
+
+@pytest.mark.parametrize("holdings", [[], [SPARE_CASH], [NOT_IN_A_SYMPHONY]])
+@pytest.mark.parametrize("totals", [
+    {"total_cash": 30.0, "portfolio_value": 5000.0}, {"total_cash": 0.0, "portfolio_value": 0.0}, {},
+    {"total_cash": None, "portfolio_value": None}])
+def test_composer_without_holdings_that_is_not_all_cash(monkeypatch, holdings, totals):
+    fake_composer(monkeypatch, holdings, totals)
+    with pytest.raises(Exception):
+        composer_api.get_account_data("abc")
+
+
+def test_composer_totals_are_only_needed_without_holdings(monkeypatch):
+    fake_composer(monkeypatch, [composer_row("SPY", 1.0)], None)
+    assert composer_api.get_account_data("abc")["percentages"]["SPY"] == 100.0
+
+
 def fake_alpaca(monkeypatch, positions, cash="0", long_market_value="0"):
     client = SimpleNamespace(
         _session=SimpleNamespace(request=print),
