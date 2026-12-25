@@ -1,7 +1,7 @@
 from alpaca.trading.client import TradingClient
 from logger_config import setup_logger
 from dotenv import load_dotenv
-import yaml
+from functools import partial
 import os
 
 # Load environment variables from .env file
@@ -22,7 +22,14 @@ def get_alpaca_percentages():
         dict: Dict of assets and their percent of the portfolio
     """
     trading_client = TradingClient(os.getenv('ALPACA_API_KEY'), os.getenv('ALPACA_SECRET_KEY'), paper=PAPER)
+    # The library has no time limit of its own, so a dead connection could hang until after the close
+    trading_client._session.request = partial(trading_client._session.request, timeout=30)
     holdings = trading_client.get_all_positions()
+    if not holdings:
+        # Everything in Schwab gets sold if the source is all cash, so make sure that it is
+        account = trading_client.get_account()
+        if float(account.cash) <= 0 or float(account.long_market_value) != 0:
+            raise Exception("Alpaca listed no holdings, but the account isn't all cash")
     # Collect the Assets
     assets = {}
     for asset in holdings:
@@ -42,7 +49,7 @@ def get_alpaca_percentages():
         percentages.update({asset: amount})
 
     # Lets validate that we have the correct percentage
-    if per_checksum < 99:
+    if holdings and per_checksum < 99:
         raise Exception("Invalid Checksum")
     
     percentages.update({"checksum": per_checksum})

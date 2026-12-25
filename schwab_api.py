@@ -1,9 +1,12 @@
 from schwab.orders.equities import equity_buy_market, equity_sell_market
 from logger_config import setup_logger
+from authlib.common.errors import AuthlibBaseError
 from schwab.auth import easy_client, client_from_manual_flow, client_from_token_file
 from dotenv import load_dotenv
 from schwab.utils import Utils
+from market_hours import MarketHours
 from pprint import pformat
+from datetime import datetime
 from enum import Enum
 import httpx
 import math
@@ -56,6 +59,9 @@ SELL_TIMEOUT = int(os.getenv("SELL_TIMEOUT"))
 ORDER_WAIT = int(os.getenv("ORDER_WAIT"))
 # --------------------------------------
 
+# Order statuses that will not change anymore
+FINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "REPLACED"}
+
 def create_client():
     """Simple function to create a client to use
 
@@ -95,21 +101,88 @@ def read_in_accounts() -> set:
 class schwab_client:
     def __init__(self) -> None:
         self.c = create_client()
+        self.market = MarketHours()
+        # Every order sent, per account number. Only used for the report.
+        self.sent_orders = {}
 
     def is_token_valid(self) -> bool:
         """Used to check if token is valid
 
         Returns:
             bool: True/False on if token is still valid
+
+        Raises if Schwab can't be reached or has a problem, because that says nothing about the token
         """
-        resp = self.c.get_account_numbers()
+        try:
+            resp = self.c.get_account_numbers()
+        except AuthlibBaseError as e:
+            logger.error(f"!!! Token was refused: {e} !!!")
+            return False
         
         if resp.status_code == httpx.codes.OK:
             logger.info("-- Token was found to be active ---")
             return True
         
+        if resp.status_code != httpx.codes.UNAUTHORIZED:
+            raise Exception(f"Schwab answered with error {resp.status_code}")
+
         logger.info("!!! Token was found to be not active !!!")
         return False
+
+    def get_market_hours(self, day):
+        """Used to get the stock market hours of a day
+
+        Returns:
+            tuple/None: (open, close) or None when closed all day
+        """
+        resp = self.c.get_market_hours([self.c.MarketHours.Market.EQUITY], date=day)
+
+        if resp.status_code != httpx.codes.OK:
+            raise Exception(f"Schwab answered with error {resp.status_code} when asked for the market hours")
+
+        hours = next(iter(resp.json()["equity"].values()))
+        if hours["isOpen"] is False:
+            return None
+        session = hours["sessionHours"]["regularMarket"]
+        return datetime.fromisoformat(session[0]["start"]), datetime.fromisoformat(session[-1]["end"])
+
+    def place_market_order(self, account_num: str, account_hash: str, side: str, ticker: str, quantity: int):
+        """Sends one order, unless the market is closed
+
+        Returns:
+            int: order id
+        """
+        if not self.market.is_open():
+            raise Exception("The market is closed")
+        build = equity_sell_market if side == "Sell" else equity_buy_market
+        order = {"side": side, "ticker": ticker, "quantity": quantity, "id": None, "status": "no answer from Schwab",
+                 "retried": False}
+        self.sent_orders.setdefault(account_num, []).append(order)
+        response = self.c.place_order(account_hash, build(symbol=ticker, quantity=quantity).build())
+        if response.is_error:
+            order["status"] = f"refused by Schwab ({response.status_code}) {response.text[:200]}".strip()
+        else:
+            order["status"] = "not confirmed as filled"
+        order["id"] = Utils(self.c, account_hash).extract_order_id(response)
+        return order["id"]
+
+    def confirm_orders(self, account_num: str) -> bool:
+        """Looks up the orders sent for an account. Only reads, never sends anything.
+
+        Returns:
+            bool: True when no order is open anymore
+        """
+        account_hash = self.get_account_hash(account_num)
+        done = True
+        for order in self.sent_orders.get(account_num, []):
+            if order["id"] is None or order["status"] in FINAL_STATUSES:
+                continue
+            resp = self.c.get_order(order["id"], account_hash)
+            if resp.status_code == httpx.codes.OK and resp.json()["status"] in FINAL_STATUSES:
+                order["status"] = resp.json()["status"]
+            else:
+                done = False
+        return done
 
     def access_to_expected_accounts(self) -> bool:
         """Used to check if expected accounts are returned
@@ -363,7 +436,7 @@ class schwab_client:
                 logger.info(f"!!! Skipping {ticker} as quantity is 0 !!!")
                 continue
             logger.info(f"!!! Selling {quantity} of {ticker} !!!")
-            orders.append(Utils(self.c, account_hash).extract_order_id(self.c.place_order(account_hash, equity_sell_market(symbol=ticker, quantity=quantity).build())))
+            orders.append(self.place_market_order(account_num, account_hash, "Sell", ticker, quantity))
         
         return orders
 
@@ -385,7 +458,7 @@ class schwab_client:
                 logger.info(f"!!! Skipping {ticker} as quantity is 0 !!!")
                 continue
             logger.info(f"!!! Buying {quantity} of {ticker} !!!")
-            orders.append(Utils(self.c, account_hash).extract_order_id(self.c.place_order(account_hash, equity_buy_market(symbol=ticker, quantity=quantity).build())))
+            orders.append(self.place_market_order(account_num, account_hash, "Buy", ticker, quantity))
         
         return
 
@@ -396,6 +469,10 @@ class schwab_client:
             account_hash (str): hash of account to interact with
             tickers (dict): Dictionary of new tickers to buy
         """
+
+        # For the report: anything sent before now belongs to an attempt that failed
+        for order in self.sent_orders.get(account_num, []):
+            order["retried"] = True
 
         old = self.get_current_holdings(account_num)
         new = tickers

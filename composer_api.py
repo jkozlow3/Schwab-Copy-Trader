@@ -33,7 +33,7 @@ def _get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
     with httpx.Client(timeout=30.0) as client:
         resp = client.get(url, headers=headers)
         if resp.status_code >= 400:
-            raise RuntimeError(f"Composer GET {path} failed: {resp.status_code} {resp.text}")
+            raise RuntimeError(f"Composer GET {path} failed: {resp.status_code} {resp.text[:300]}")
         return resp.json()
 
 def list_accounts() -> Any:
@@ -51,7 +51,10 @@ def _normalize_positions_to_percentages(positions: Any):
         sym = row.get("symbol")
         symph = row.get("symphony")
         
-        if not sym or asset is None or asset.lower() != "equities" or not symph:
+        if not symph:
+            # Not part of a symphony, such as spare cash
+            continue
+        if not sym or asset is None or asset.lower() != "equities":
             if sym != "$USD":
                 continue
         # If its in a symphony grab its percentage and assets
@@ -111,7 +114,7 @@ def get_composer_percentages() -> Dict[str, Any]:
         logger.info(f"Account {account_uuid} percentages: {percentages}")
     
         return percentages
-    return None
+    raise RuntimeError("Composer returned no accounts")
 
 if __name__ == "__main__":
     pass

@@ -19,7 +19,9 @@ jobs:
           # The pinned numpy and pandas have no ready-made Python 3.13 packages
           python-version: "3.12"
       - name: Install dependencies
-        run: pip install -c requirements.txt alpaca-py schwab-py httpx python-dotenv PyYAML pyinstaller==6.11.1
+        run: pip install -c requirements.txt alpaca-py schwab-py httpx python-dotenv PyYAML pyinstaller==6.11.1 pytest
+      - name: Test with pretend brokers
+        run: python -m pytest -q tests
       - name: Build
         run: |
           pyinstaller --onefile --console --collect-data tzdata copy_trade.py
@@ -31,7 +33,8 @@ jobs:
           # Debug mode with no keys: copy_trade.exe stops at the Schwab login prompt
           sed -e "s/^HOSTING_ENV.*/HOSTING_ENV = 'cloud'/" -e "s/^COMPOSER_API_KEY.*/COMPOSER_API_KEY = 'not-a-real-key'/" \
               -e "s/^COMPOSER_API_SECRET.*/COMPOSER_API_SECRET = 'not-a-real-secret'/" ../example.env > .env
-          ../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true
+          # It keeps retrying until the market closes, so stop it after a minute
+          timeout 60 ../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true
           cat copy_trade.txt
           grep -q "Mode: debug" copy_trade.txt
           grep -q "api.schwabapi.com/v1/oauth/authorize" copy_trade.txt

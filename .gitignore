@@ -10,3 +10,4 @@ tmp_token
 copy_trade.spec
 *.exe
 *.zip
+.pytest_cache
