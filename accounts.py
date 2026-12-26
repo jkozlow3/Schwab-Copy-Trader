@@ -2,21 +2,24 @@
 
 Each account has its own section:
     ACCOUNT_1_NAME, ACCOUNT_1_NUMBER, ACCOUNT_1_ENABLED, ACCOUNT_1_TRADE_WITH, ACCOUNT_1_PADDING
+and optionally another percentage for some days:
+    ACCOUNT_1_REDUCED_TRADE_WITH, ACCOUNT_1_REDUCED_DATES
 A .env without sections still works: SCHWAB_ACCOUNT_NUMS with one TRADE_WITH and PADDING for all accounts.
 """
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
 from dotenv import dotenv_values
-from typing import Dict, List, Mapping, Tuple
+from typing import Dict, FrozenSet, List, Mapping, Optional, Tuple
 import math
 import os
 import re
 
-SECTION_SETTING = re.compile(r"ACCOUNT_(\d+)_(NAME|NUMBER|ENABLED|TRADE_WITH|PADDING)")
+SECTION_SETTING = re.compile(r"ACCOUNT_(\d+)_(NAME|NUMBER|ENABLED|TRADE_WITH|PADDING|REDUCED_TRADE_WITH|REDUCED_DATES)")
 # A section setting that isn't spelled as above, such as ACCOUNT2_NUMBER
-MISSPELLED_SETTING = re.compile(r"(A.*)_(NUMBER|ENABLED|TRADE_WITH|PADDING)")
+MISSPELLED_SETTING = re.compile(r"(A.*)_(NUMBER|ENABLED|TRADE_WITH|PADDING|REDUCED_DATES)")
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,23 @@ class Account:
     trade_with: float
     # Dollars to leave out of the calculation
     padding: float
+    # Percentage to trade with on the reduced dates
+    reduced_trade_with: Optional[float] = None
+    reduced_dates: FrozenSet[date] = frozenset()
+
+    def on(self, day: date) -> Account:
+        """The account with the percentage of that day as its trade_with"""
+        if day not in self.reduced_dates:
+            return self
+        return replace(self, label=f"{self.label}, {self.reduced_trade_with:g}% today", trade_with=self.reduced_trade_with)
+
+    def must_trade_on(self, day: date) -> bool:
+        """True on a reduced date and on the next weekday, when the account goes back to its normal percentage.
+        Then it has to trade even if the source doesn't change."""
+        weekday_before = day - timedelta(days=1)
+        while weekday_before.weekday() >= 5:
+            weekday_before -= timedelta(days=1)
+        return day in self.reduced_dates or weekday_before in self.reduced_dates
 
 
 @dataclass
@@ -68,6 +88,19 @@ def _account_number(name: str, value: str) -> str:
     return number
 
 
+def _dates(name: str, value: str) -> FrozenSet[date]:
+    dates = set()
+    for text in filter(None, (part.strip() for part in value.split(","))):
+        try:
+            day = datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError(f"{name} in the .env has a date that isn't written like 2027-10-07: {text}") from None
+        if day.weekday() >= 5:
+            raise ValueError(f"{name} in the .env has a date on a weekend: {text}")
+        dates.add(day)
+    return frozenset(dates)
+
+
 def _from_sections(settings: Mapping[str, str], keys_in_file: List[str]) -> AccountSettings:
     sections: Dict[int, Dict[str, str]] = {}
     prefixes: Dict[int, str] = {}
@@ -93,10 +126,16 @@ def _from_sections(settings: Mapping[str, str], keys_in_file: List[str]) -> Acco
                 raise ValueError(f"{prefix}ENABLED in the .env must be 'true' or 'false'" if enabled
                                  else f"{prefix}ENABLED is missing in the .env")
             number = _account_number(f"{prefix}NUMBER", values.get("NUMBER", ""))
+            reduced_trade_with, reduced_dates = None, _dates(f"{prefix}REDUCED_DATES", values.get("REDUCED_DATES", ""))
+            if reduced_dates or values.get("REDUCED_TRADE_WITH"):
+                reduced_trade_with = _number(f"{prefix}REDUCED_TRADE_WITH", values.get("REDUCED_TRADE_WITH", ""), 1, 100)
+                if not reduced_dates:
+                    raise ValueError(f"{prefix}REDUCED_DATES is missing in the .env")
             result.accounts.append(Account(
                 label=f"{label} (ending {number[-4:]})", number=number,
                 trade_with=_number(f"{prefix}TRADE_WITH", values.get("TRADE_WITH", ""), 1, 100),
-                padding=_number(f"{prefix}PADDING", values.get("PADDING", ""), 0)))
+                padding=_number(f"{prefix}PADDING", values.get("PADDING", ""), 0),
+                reduced_trade_with=reduced_trade_with, reduced_dates=reduced_dates))
         except ValueError as e:
             result.problems.append((label, str(e)))
 

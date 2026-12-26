@@ -168,6 +168,197 @@ def test_nothing_to_order_is_a_success(world):
     assert "no orders were needed" in only_email(world)[1]
 
 
+# --------------------------------- Reduced dates. Today is Monday, December 28.
+
+@pytest.fixture
+def reduced(world, monkeypatch):
+    """The first account is an HSA with 45% on some dates, the second one has no dates"""
+    def reduced(dates):
+        for number, name, account in ((1, "HSA", "11111111"), (2, "Business", "22222222")):
+            for key, value in (("NAME", name), ("NUMBER", account), ("ENABLED", "true"), ("TRADE_WITH", "100"), ("PADDING", "0")):
+                monkeypatch.setenv(f"ACCOUNT_{number}_{key}", value)
+        monkeypatch.setenv("ACCOUNT_1_REDUCED_TRADE_WITH", "45")
+        monkeypatch.setenv("ACCOUNT_1_REDUCED_DATES", dates)
+        # Both accounts have what the source holds
+        for account in world.schwab.accounts.values():
+            account.update(cash=0.0, shares={"SPY": 10})
+        save(world.composer)
+    return reduced
+
+
+def test_reduced_date_with_a_change_trades_at_once(world, reduced):
+    reduced("2026-12-28")
+    world.composer = composer(TQQQ=100.0)
+    assert run()
+    assert world.schwab.sent("11111111") == [("SELL", "SPY", 10), ("BUY", "TQQQ", 9)]
+    assert world.schwab.sent("22222222") == [("SELL", "SPY", 10), ("BUY", "TQQQ", 20)]
+    assert world.time.strftime("%H:%M") == "15:56"
+    assert "HSA (ending 1111), 45% today: SUCCESS" in only_email(world)[1]
+    assert saved()["assets"] == world.composer["assets"]
+
+
+def test_reduced_date_without_a_change_trades_only_that_account(world, reduced):
+    reduced("2026-12-28, 2026-12-29")
+    assert run()
+    assert world.schwab.sent("11111111") == [("SELL", "SPY", 6)] and world.schwab.sent("22222222") == []
+    assert world.schwab.orders[0]["time"].strftime("%H:%M") == "15:56"
+    assert world.time.strftime("%H:%M") == "16:00"
+    subject, body = only_email(world)
+    assert "SUCCESS - all 2 accounts" in subject
+    assert "HSA (ending 1111), 45% today: SUCCESS\n  Sell 6 SPY: filled" in body
+    assert "Business (ending 2222): SUCCESS\n  The source account didn't change" in body
+
+
+def test_day_after_a_reduced_date_goes_back_without_a_change(world, reduced):
+    """December 25 was the Friday before"""
+    reduced("2026-12-24, 2026-12-25")
+    world.schwab.accounts["11111111"].update(cash=600.0, shares={"SPY": 4})
+    assert run()
+    assert world.schwab.sent("11111111") == [("BUY", "SPY", 6)] and world.schwab.sent("22222222") == []
+    assert "HSA (ending 1111): SUCCESS" in only_email(world)[1]
+
+
+@pytest.mark.parametrize("dates", ["2026-12-24", "2026-12-29", "2027-10-07"])
+def test_other_days_still_wait_for_a_change(world, reduced, dates):
+    reduced(dates)
+    assert run()
+    assert world.schwab.orders == []
+    assert "no changes to copy" in only_email(world)[0]
+
+
+def test_change_after_the_reduced_account_traded(world, reduced):
+    """The other account copies the change, and the reduced one doesn't trade a second time"""
+    reduced("2026-12-28")
+    before, after = world.composer, composer(TQQQ=100.0)
+    world.composer = lambda: before if world.time.strftime("%H:%M") < "15:58" else after
+    assert run()
+    assert world.schwab.sent("11111111") == [("SELL", "SPY", 6)]
+    assert world.schwab.sent("22222222") == [("SELL", "SPY", 10), ("BUY", "TQQQ", 20)]
+    body = only_email(world)[1]
+    assert "Sell 6 SPY: filled" in body and "Buy 20 TQQQ: filled" in body
+
+
+def test_source_down_after_the_reduced_account_traded(world, reduced):
+    reduced("2026-12-28")
+    before = world.composer
+    world.composer = lambda: before if world.time.strftime("%H:%M") < "15:58" else RuntimeError("down")
+    world.alpaca = RuntimeError("down")
+    assert not run()
+    assert world.schwab.sent("11111111") == [("SELL", "SPY", 6)] and world.schwab.sent("22222222") == []
+    subject, body = only_email(world)
+    assert "FAILURE - 1 of 2 accounts" in subject
+    assert "HSA (ending 1111), 45% today: SUCCESS" in body and "Business (ending 2222): FAILURE - Composer" in body
+
+
+def test_reduced_account_that_fails_is_reported(world, reduced):
+    reduced("2026-12-28")
+    world.schwab.place_hook = lambda order, n: httpx.Response(400)
+    assert not run()
+    assert "FAILURE - 1 of 2 accounts" in only_email(world)[0]
+
+
+def test_reduced_date_with_an_early_close(world, reduced):
+    reduced("2026-12-24")
+    world.schwab.close = "13:00:00"
+    world.time = world.time.replace(day=24, hour=12, minute=56)
+    assert run()
+    assert world.schwab.sent("11111111") == [("SELL", "SPY", 6)]
+    assert world.time.strftime("%H:%M") == "13:00"
+
+
+def test_started_too_late_on_a_reduced_date(world, reduced):
+    reduced("2026-12-28")
+    world.time = world.time.replace(hour=16, minute=1)
+    assert not run()
+    assert world.schwab.orders == []
+    assert "There were trades to place, but the market is closed" in only_email(world)[1]
+
+
+def test_debug_on_a_reduced_date(world, reduced, monkeypatch):
+    reduced("2026-12-28")
+    import copy_trade, report, trading
+    for module in (copy_trade, report, trading, schwab_api):
+        if hasattr(module, "MODE"):
+            monkeypatch.setattr(module, "MODE", schwab_api.Modes.DEBUG)
+    assert run()
+    assert world.schwab.orders == []
+    body = only_email(world)[1]
+    assert "Sell 6 SPY" in body and "The source account didn't change" in body
+
+
+# --------------------------------- Only some symphonies
+
+def read_composer():
+    import composer_api
+
+    return composer_api.get_composer_percentages()
+
+
+@pytest.fixture
+def symphonies(world, monkeypatch):
+    """Composer answers through the real reader, with symphony "a" in SPY and "b" in TQQQ. "a" is chosen."""
+    import composer_api
+    import holdings_source
+
+    def symphony(symphony_id, ticker, shares):
+        value = shares * 100.0
+        return {"id": symphony_id, "name": symphony_id, "cash": 0.0, "value": value, "holdings": [
+            {"ticker": ticker, "price": 100.0, "allocation": 1.0, "amount": shares, "value": value}]}
+
+    def get(path):
+        world.reads.append("composer")
+        if isinstance(world.composer, Exception):
+            raise world.composer
+        if path == "/accounts/list":
+            return {"accounts": [{"account_number": "123", "account_uuid": "abc"}]}
+        assert path == "/portfolio/accounts/abc/symphony-stats-meta"
+        return {"symphonies": world.composer}
+
+    world.composer = [symphony("a", "SPY", 5.0), symphony("b", "TQQQ", 5.0)]
+    monkeypatch.setattr(composer_api, "_get", get)
+    monkeypatch.setattr(composer_api, "COMPOSER_ACCOUNT_NUM", "123")
+    monkeypatch.setattr(composer_api, "COMPOSER_SYMPHONY_IDS", ["a"])
+    monkeypatch.setattr(holdings_source, "get_composer_percentages", composer_api.get_composer_percentages)
+    return symphony
+
+
+def test_chosen_symphony_is_copied(world, symphonies):
+    assert run()
+    assert world.schwab.sent() == [("SELL", "UVXY", 100), ("BUY", "SPY", 10)]
+    assert "Copied from: Composer" in only_email(world)[1]
+
+
+def test_change_in_another_symphony_is_ignored(world, symphonies):
+    save(read_composer())
+    world.composer = [world.composer[0], symphonies("b", "UVXY", 9.0)]
+    assert run()
+    assert world.schwab.orders == [] and "no changes to copy" in only_email(world)[0]
+
+
+def test_change_in_the_chosen_symphony_is_copied(world, symphonies):
+    save(read_composer())
+    world.composer = [symphonies("a", "TQQQ", 5.0), world.composer[1]]
+    assert run()
+    assert world.schwab.sent() == [("SELL", "UVXY", 100), ("BUY", "TQQQ", 20)]
+
+
+def test_wrong_symphony_id_does_not_trade_or_use_the_backup(world, symphonies, monkeypatch):
+    import composer_api
+
+    monkeypatch.setattr(composer_api, "COMPOSER_SYMPHONY_IDS", ["a", "wrong"])
+    assert not run()
+    assert world.schwab.orders == [] and "alpaca" not in world.reads
+    subject, body = only_email(world)
+    assert "FAILURE" in subject and "COMPOSER_SYMPHONY_IDS in the .env has wrong" in body
+
+
+def test_backup_is_used_if_the_symphonies_can_not_be_read(world, symphonies):
+    world.composer = RuntimeError("Composer GET failed: 503")
+    assert run()
+    assert world.schwab.sent() == [("SELL", "UVXY", 100), ("BUY", "TQQQ", 20)]
+    assert "Copied from: Alpaca" in only_email(world)[1]
+
+
 # --------------------------------- Problems before trading
 
 def test_short_outages_are_retried(world):

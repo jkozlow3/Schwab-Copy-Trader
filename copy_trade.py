@@ -13,7 +13,7 @@ try:
     from market_hours import MarketHours
     from schwab_api import MODE, Modes, schwab_client
     from trading import copy_to_accounts
-    from report import send_no_trades_report, send_report, send_trade_report
+    from report import report_accounts, send_no_trades_report, send_report, send_trade_report
 
     # Load environment variables from .env file
     load_dotenv()
@@ -33,7 +33,7 @@ except Exception as e:
                f"Please check the global settings in the .env.\n\nError: {e!r}")
     sys.exit(1)
 
-__version__ = "2026.12.26.2"
+__version__ = "2026.12.26.3"
 
 logger = setup_logger('copy_trade', 'logs/copy_trade.log')
 
@@ -88,8 +88,11 @@ def close_program(success: bool):
 
 def show_accounts(settings):
     """Show at the start which accounts will be traded, so that a mistake in the .env stands out"""
-    lines = [f"{account.label}: trades with {account.trade_with:g}%, padding ${account.padding:,.2f}"
-             for account in settings.accounts]
+    lines = []
+    for account in settings.accounts:
+        lines.append(f"{account.label}: trades with {account.trade_with:g}%, padding ${account.padding:,.2f}")
+        if account.reduced_dates:
+            lines.append(f"  {account.reduced_trade_with:g}% on: {', '.join(str(day) for day in sorted(account.reduced_dates))}")
     lines += [f"{label}: turned off in the .env" for label in settings.disabled]
     lines += [f"{label}: SKIPPED - {problem}" for label, problem in settings.problems]
     for line in lines or ["No Schwab accounts found in the .env"]:
@@ -106,6 +109,11 @@ def main():
     failed_account = set()
     settings = read_accounts()
     show_accounts(settings)
+    # The day each account traded without a change of the source, so that a later change doesn't make it trade again
+    traded_anyway = {}
+    # What today's email says about the accounts traded so far
+    reports = {}
+    source = ""
     while True:
         if len(failed_account) > 0:
             logger.error("\n!!! Some accounts have failed !!!\n")
@@ -130,11 +138,16 @@ def main():
                     close_program(True)
 
                 # We are just going to check for changes and then copy trade instead of
-                if check_for_change():
+                changed = check_for_change()
+                today = market.now().date()
+                # On its reduced dates and the day after, an account trades without a change too, but only once a day
+                accounts = [account.on(today) for account in settings.accounts
+                            if traded_anyway.get(account.number) != today and (changed or account.must_trade_on(today))]
+                if changed or accounts:
                     if MODE is Modes.LIVE and not market.is_open():
-                        error = "The source account changed, but the market is closed"
+                        error = ("The source account changed" if changed else "There were trades to place") + ", but the market is closed"
                     else:
-                        logger.info("\n=== Change Detected ===\n")
+                        logger.info("\n=== Change Detected ===\n" if changed else "\n=== No change, but a day to trade anyway ===\n")
                         logger.info(f"Waiting for {CHANGE_WAIT} seconds before executing trades")
                         print(f"Waiting for {CHANGE_WAIT} seconds before executing trades")
                         time.sleep(CHANGE_WAIT)
@@ -150,23 +163,31 @@ def main():
 
         if todays_perctanges is not None:
             # Error per account, None when there was none
-            results = {account.number: "skipped because it failed earlier" for account in settings.accounts}
-            results.update(copy_to_accounts(schwab_conn, [account for account in settings.accounts
+            results = {account.number: "skipped because it failed earlier" for account in accounts}
+            results.update(copy_to_accounts(schwab_conn, [account for account in accounts
                                                           if account.number not in failed_account],
                                             todays_perctanges["percentages"]))
             failed_account.update(number for number, error in results.items() if error)
             
             # Record the changes locally for tomorrow. Debug mode didn't trade, so the change is still open.
-            if MODE is Modes.LIVE:
+            if changed and MODE is Modes.LIVE:
                 save_changes(todays_perctanges)
             if None in results.values():
                 logger.info("\n=== Trades Executed ===\n")
                 print("Trades Executed")
-            all_good = send_trade_report(schwab_conn, settings, results, todays_perctanges["source"])
-            if QUIT_AFTER_TRADE or MODE is Modes.DEBUG:
-                close_program(all_good)
+            source = todays_perctanges["source"]
+            reports.update(report_accounts(schwab_conn, accounts, results))
+            if changed or MODE is Modes.DEBUG or not QUIT_AFTER_TRADE:
+                all_good = send_trade_report(settings, reports, source)
+                reports = {}
+                if QUIT_AFTER_TRADE or MODE is Modes.DEBUG:
+                    close_program(all_good)
+            if not changed:
+                # The other accounts keep waiting for a change
+                traded_anyway.update({account.number: today for account in accounts})
         elif QUIT_AFTER_TRADE and market.is_over():
-            close_program(send_no_trades_report(settings, error))
+            close_program(send_trade_report(settings, reports, source, error) if reports
+                          else send_no_trades_report(settings, error))
         print("Awaiting Changes")
         time.sleep(PERIOD)
 

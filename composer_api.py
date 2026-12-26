@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from logger_config import setup_logger
 from dotenv import load_dotenv
 import httpx
@@ -15,12 +15,17 @@ COMPOSER_API_BASE    = "https://api.composer.trade/api/v0.1"
 COMPOSER_API_KEY     = os.getenv("COMPOSER_API_KEY", "").strip()
 COMPOSER_API_SECRET  = os.getenv("COMPOSER_API_SECRET", "").strip()  # the token string after "Bearer "
 COMPOSER_ACCOUNT_NUM = os.getenv("COMPOSER_ACCOUNT_NUM", "").strip()
+# Only copy these symphonies, split on ",". Empty copies every symphony in the account.
+COMPOSER_SYMPHONY_IDS = [i.strip() for i in os.getenv("COMPOSER_SYMPHONY_IDS", "").split(",") if i.strip()]
 
 # Endpoints
 ACCOUNTS_PATH              = "/accounts/list"                       
 ACCOUNT_HOLDINGS_PATH_TMPL = "/portfolio/accounts/{account_uuid}/holding-stats" 
 ACCOUNT_TOTALS_PATH_TMPL   = "/portfolio/accounts/{account_uuid}/total-stats"
-SYMPHONY_PATH_TMPL         = "/symphonies/{symphony_id}"       
+SYMPHONIES_PATH_TMPL       = "/portfolio/accounts/{account_uuid}/symphony-stats-meta"
+
+class SymphonyNotFound(Exception):
+    """COMPOSER_SYMPHONY_IDS has an ID that isn't in the account. Copying anything else instead would be wrong."""
 
 def _get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
     """HTTP GET helper with Composer auth."""
@@ -100,13 +105,44 @@ def _require_all_cash(account_uuid: str) -> None:
     if cash <= 0 or abs(value - cash) > 1:
         raise RuntimeError(f"Composer listed no holdings, but the account isn't all cash (value {value}, cash {cash})")
 
-def get_symphony_percentages(symphony_id: str):
-    """Pull a single symphony definition and convert its weights to percentages.
+def get_symphony_data(account_uuid: str, symphony_ids: List[str]):
+    """Pull only some symphonies of a Composer account and convert them to % of their value together.
 
     Args:
-        symphony_id: The Composer symphony id.
+        account_uuid: The Composer brokerage account id.
+        symphony_ids: The Composer symphony ids.
     """
-    return None
+    data = _get(SYMPHONIES_PATH_TMPL.format(account_uuid=account_uuid))
+    symphonies = {symphony["id"]: symphony for symphony in data["symphonies"]}
+    missing = [symphony_id for symphony_id in symphony_ids if symphony_id not in symphonies]
+    if missing:
+        found = ", ".join(f"{symphony_id} ({symphony.get('name')})" for symphony_id, symphony in symphonies.items())
+        raise SymphonyNotFound(f"COMPOSER_SYMPHONY_IDS in the .env has {', '.join(missing)}, which isn't in the Composer "
+                               f"account. Symphonies in the account: {found or 'none'}")
+
+    assets = {}
+    for symphony_id in dict.fromkeys(symphony_ids):
+        symphony = symphonies[symphony_id]
+        cash = float(symphony["cash"])
+        # Cash has its own field
+        holdings = [holding for holding in symphony["holdings"] if holding["ticker"] != "$USD"]
+        if not holdings and (cash <= 0 or abs(symphony["value"] - cash) > 1):
+            raise RuntimeError(f"Composer listed no holdings for symphony {symphony_id}, but it isn't all cash "
+                               f"(value {symphony['value']}, cash {cash})")
+        if cash > 0:
+            holdings.append({"ticker": "$USD", "price": 1.0, "value": cash, "amount": cash})
+        for holding in holdings:
+            asset = assets.setdefault(holding["ticker"], {"current_price": holding.get("price"), "market_value": 0.0, "qty": 0.0})
+            asset["market_value"] += holding["value"]
+            asset["qty"] += holding["amount"]
+
+    total = sum(asset["market_value"] for asset in assets.values())
+    percentages = {}
+    for symbol, asset in assets.items():
+        asset["rounded_qty"] = round(asset["qty"], 2)
+        percentages[symbol] = round(asset["market_value"] / total * 100, 2)
+    percentages["checksum"] = sum(percentages.values())
+    return {"assets": assets, "percentages": percentages, "portfolio_total": total}
 
 def get_composer_percentages() -> Dict[str, Any]:
     accounts = list_accounts()
@@ -123,7 +159,10 @@ def get_composer_percentages() -> Dict[str, Any]:
         if not account_uuid:
             raise RuntimeError(f"Account number {COMPOSER_ACCOUNT_NUM} not found in Composer accounts.")
         
-        percentages = get_account_data(account_uuid)
+        if COMPOSER_SYMPHONY_IDS:
+            percentages = get_symphony_data(account_uuid, COMPOSER_SYMPHONY_IDS)
+        else:
+            percentages = get_account_data(account_uuid)
         logger.info(f"Account {account_uuid} percentages: {percentages}")
     
         return percentages
