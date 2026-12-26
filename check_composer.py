@@ -2,10 +2,11 @@
 
 Read-only: it never connects to Schwab, places an order or changes saved_pos.yaml.
 """
-from composer_api import get_composer_percentages
+from composer_api import COMPOSER_SYMPHONY_IDS, get_composer_percentages
 
 
 def main() -> None:
+    print(f"Symphonies: {', '.join(COMPOSER_SYMPHONY_IDS) or 'all in the account'}\n")
     data = get_composer_percentages()
     percentages = dict(data["percentages"])
     checksum = percentages.pop("checksum")

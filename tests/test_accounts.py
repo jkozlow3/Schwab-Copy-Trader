@@ -1,4 +1,5 @@
 """The account sections of the .env"""
+from datetime import date
 from pathlib import Path
 import os
 
@@ -94,6 +95,50 @@ def test_wrong_setting_skips_only_that_account(read, old, new, reason):
     assert len(settings.problems) == 1
     label, problem = settings.problems[0]
     assert label == "HSA" and reason in problem
+
+
+REDUCED = """
+ACCOUNT_1_REDUCED_TRADE_WITH = 45
+ACCOUNT_1_REDUCED_DATES = '2027-10-07, 2027-10-08, 2027-11-09, 2027-11-10, 2028-10-05, 2028-10-06, 2029-10-04, 2029-10-05, 2029-11-08, 2029-11-09, 2030-10-10, 2030-10-11, 2030-11-07, 2030-11-08'
+"""
+
+
+def test_reduced_dates(read):
+    settings = read(SECTIONS.replace("= 45", "= 100") + REDUCED)
+    assert settings.problems == []
+    hsa, business = settings.accounts
+    assert len(hsa.reduced_dates) == 14 and business.reduced_dates == frozenset()
+    trade_with = {day: hsa.on(date(2027, 10, day)).trade_with for day in range(6, 13)}
+    assert trade_with == {6: 100, 7: 45, 8: 45, 9: 100, 10: 100, 11: 100, 12: 100}
+    assert hsa.on(date(2027, 10, 7)).label == "HSA (ending 1111), 45% today"
+    assert business.on(date(2027, 10, 7)) == business
+
+
+def test_days_an_account_trades_without_a_change(read):
+    hsa, business = read(SECTIONS + REDUCED).accounts
+    days = [date.fromordinal(day) for day in range(date(2027, 1, 1).toordinal(), date(2031, 1, 1).toordinal())]
+    holidays = {date(2027, 10, 11), date(2027, 11, 11), date(2028, 10, 9), date(2029, 10, 8), date(2029, 11, 12),
+                date(2030, 10, 14), date(2030, 11, 11)}
+    assert {day for day in days if hsa.must_trade_on(day) and day.weekday() < 5} == hsa.reduced_dates | holidays
+    assert not any(business.must_trade_on(day) for day in days)
+
+
+@pytest.mark.parametrize("old, new, reason", [
+    ("2027-10-08", "2027-10-09", "on a weekend: 2027-10-09"),
+    ("2027-10-08", "2027-13-08", "isn't written like"),
+    ("2027-10-08", "10/8/2027", "isn't written like"),
+    ("2027-10-07, 2027-10-08", "2027-10-07 2027-10-08", "isn't written like"),
+    ("REDUCED_TRADE_WITH = 45", "REDUCED_TRADE_WITH = 45%", "REDUCED_TRADE_WITH in the .env is not a number"),
+    ("REDUCED_TRADE_WITH = 45", "REDUCED_TRADE_WITH = 0", "must be from 1 to 100"),
+    ("ACCOUNT_1_REDUCED_TRADE_WITH = 45", "", "ACCOUNT_1_REDUCED_TRADE_WITH is missing"),
+    ("ACCOUNT_1_REDUCED_DATES", "ACCOUNT_1_REDUCED_DATE", "ACCOUNT_1_REDUCED_DATES is missing"),
+])
+def test_wrong_reduced_setting_skips_only_that_account(read, old, new, reason):
+    text = SECTIONS + REDUCED
+    assert text.count(old) == 1
+    settings = read(text.replace(old, new))
+    assert settings.accounts == [BUSINESS]
+    assert len(settings.problems) == 1 and reason in settings.problems[0][1]
 
 
 def test_missing_name_does_not_stop_trading(read):

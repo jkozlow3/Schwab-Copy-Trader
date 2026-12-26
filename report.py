@@ -42,35 +42,56 @@ def wait_for_fills(schwab_conn) -> None:
             time.sleep(1)
 
 
-def send_trade_report(schwab_conn, settings, results: dict, source: str) -> bool:
-    """Email the result of every account
+def report_accounts(schwab_conn, accounts: list, results: dict) -> dict:
+    """What the email says about accounts that were traded
 
     Args:
-        settings (AccountSettings): the accounts from the .env
+        accounts (list): the Accounts that were traded
         results (dict): error per account number, None when there was none
 
     Returns:
-        bool: True if every account succeeded
+        dict: (True if it failed, lines for the email) per account number
     """
     if MODE is Modes.LIVE:
         wait_for_fills(schwab_conn)
 
-    failures = len(settings.problems)
-    lines = [f"Copied from: {source.title()}"]
-    for account in settings.accounts:
+    reports = {}
+    for account in accounts:
         error = results[account.number]
         orders = schwab_conn.sent_orders.pop(account.number, [])
         if (not error and MODE is Modes.LIVE
                 and any(order["status"] != "FILLED" for order in orders if not order["retried"])):
             error = "not every order was filled"
-        failures += bool(error)
-        lines += ["", f"{account.label}: " + (f"FAILURE - {error}" if error else "SUCCESS")]
+        lines = [f"{account.label}: " + (f"FAILURE - {error}" if error else "SUCCESS")]
         for order in orders:
             status = order["status"].lower() if order["status"].isupper() else order["status"]
             lines.append(f"  {order['side']} {order['quantity']} {order['ticker']}: {status}"
                          + (" (earlier attempt)" if order["retried"] else ""))
         if not orders and not error:
             lines.append("  Already matched the source, no orders were needed")
+        reports[account.number] = (bool(error), lines)
+    return reports
+
+
+def send_trade_report(settings, reports: dict, source: str, error=None) -> bool:
+    """Email the result of every account
+
+    Args:
+        settings (AccountSettings): the accounts from the .env
+        reports (dict): from report_accounts
+        error (str): why the accounts without a report weren't traded, None if the source didn't change
+
+    Returns:
+        bool: True if every account succeeded
+    """
+    failures = len(settings.problems)
+    lines = [f"Copied from: {source.title()}"]
+    for account in settings.accounts:
+        failed, account_lines = reports.get(account.number) or (bool(error), [
+            f"{account.label}: " + (f"FAILURE - {error}" if error
+                                    else "SUCCESS\n  The source account didn't change, so no orders were sent")])
+        failures += failed
+        lines += ["", *account_lines]
     lines += _settings_lines(settings)
 
     total = len(settings.accounts) + len(settings.problems)

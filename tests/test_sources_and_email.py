@@ -54,6 +54,73 @@ def test_composer_totals_are_only_needed_without_holdings(monkeypatch):
     assert composer_api.get_account_data("abc")["percentages"]["SPY"] == 100.0
 
 
+def symphony(symphony_id, cash=0.0, **values):
+    """A symphony as in Composer's documentation, with $10 per share"""
+    return {"id": symphony_id, "name": f"Name of {symphony_id}", "cash": cash, "value": cash + sum(values.values()),
+            "holdings": [{"ticker": t, "price": 10.0, "allocation": 0.5, "amount": v / 10, "value": v} for t, v in values.items()]}
+
+
+def fake_symphonies(monkeypatch, *symphonies):
+    answers = {"/accounts/list": {"accounts": [{"account_number": "123", "account_uuid": "abc"}]},
+               "/portfolio/accounts/abc/symphony-stats-meta": {"symphonies": list(symphonies)},
+               "/portfolio/accounts/abc/holding-stats": {"holdings": [composer_row("UVXY", 1.0)]}}
+    monkeypatch.setattr(composer_api, "_get", answers.__getitem__)
+    monkeypatch.setattr(composer_api, "COMPOSER_ACCOUNT_NUM", "123")
+
+
+def read_symphonies(monkeypatch, ids):
+    monkeypatch.setattr(composer_api, "COMPOSER_SYMPHONY_IDS", ids)
+    return composer_api.get_composer_percentages()
+
+
+def test_only_the_chosen_symphony_is_read(monkeypatch):
+    fake_symphonies(monkeypatch, symphony("a", SPY=750.0, TQQQ=250.0), symphony("b", GLD=9000.0))
+    data = read_symphonies(monkeypatch, ["a"])
+    assert data["percentages"] == {"SPY": 75.0, "TQQQ": 25.0, "checksum": 100.0}
+    assert {ticker: asset["qty"] for ticker, asset in data["assets"].items()} == {"SPY": 75.0, "TQQQ": 25.0}
+    assert data["portfolio_total"] == 1000.0
+
+
+def test_several_symphonies_are_combined_by_value(monkeypatch):
+    fake_symphonies(monkeypatch, symphony("a", SPY=1000.0), symphony("b", SPY=1000.0, TQQQ=2000.0), symphony("c", GLD=500.0))
+    # An ID that is listed twice counts once
+    data = read_symphonies(monkeypatch, ["a", "b", "a"])
+    assert data["percentages"] == {"SPY": 50.0, "TQQQ": 50.0, "checksum": 100.0}
+    assert data["assets"]["SPY"]["qty"] == 200.0
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_cash_in_a_symphony_counts_once(monkeypatch, listed):
+    chosen = symphony("a", cash=100.0, SPY=900.0)
+    if listed:
+        chosen["holdings"].append({"ticker": "$USD", "price": 1.0, "allocation": 0.1, "amount": 100.0, "value": 100.0})
+    fake_symphonies(monkeypatch, chosen)
+    assert read_symphonies(monkeypatch, ["a"])["percentages"] == {"SPY": 90.0, "$USD": 10.0, "checksum": 100.0}
+
+
+def test_symphony_in_cash(monkeypatch):
+    fake_symphonies(monkeypatch, symphony("a", cash=1000.0), symphony("b", SPY=500.0))
+    assert read_symphonies(monkeypatch, ["a"])["percentages"] == {"$USD": 100.0, "checksum": 100.0}
+
+
+@pytest.mark.parametrize("cash, value", [(0.0, 0.0), (30.0, 5000.0)])
+def test_symphony_without_holdings_that_is_not_in_cash(monkeypatch, cash, value):
+    fake_symphonies(monkeypatch, {**symphony("a", cash=cash), "value": value})
+    with pytest.raises(RuntimeError, match="isn't all cash"):
+        read_symphonies(monkeypatch, ["a"])
+
+
+def test_wrong_symphony_id(monkeypatch):
+    fake_symphonies(monkeypatch, symphony("a", SPY=500.0))
+    with pytest.raises(composer_api.SymphonyNotFound, match=r"has wrong, which isn't .* a \(Name of a\)"):
+        read_symphonies(monkeypatch, ["a", "wrong"])
+
+
+def test_empty_symphony_setting_reads_the_account_as_before(monkeypatch):
+    fake_symphonies(monkeypatch, symphony("a", SPY=500.0))
+    assert read_symphonies(monkeypatch, [])["percentages"] == {"UVXY": 100.0, "checksum": 100.0}
+
+
 def fake_alpaca(monkeypatch, positions, cash="0", long_market_value="0"):
     client = SimpleNamespace(
         _session=SimpleNamespace(request=print),

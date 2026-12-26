@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from composer_api import get_composer_percentages
+from composer_api import SymphonyNotFound, get_composer_percentages
 from alpaca_api import get_alpaca_percentages 
 from logger_config import setup_logger
 from dotenv import load_dotenv
@@ -60,6 +60,9 @@ def get_percentages() -> Dict[str, Any]:
     while True:
         try:
             return {**read_with_limit(src), "source": src}
+        except SymphonyNotFound:
+            # A mistake in the .env, not an outage, so the backup must not be copied
+            raise
         except Exception as e:
             source_error = e
         if tries_left <= 0:
@@ -84,18 +87,12 @@ def get_percentages() -> Dict[str, Any]:
 def read_source(src: str) -> Dict[str, Any]:
     """Return the normalized structure {percentages, assets, portfolio_total} for a source:
       - 'alpaca'
-      - 'composer' (uses COMPOSER_ACCOUNT_NUM)
+      - 'composer' (uses COMPOSER_ACCOUNT_NUM and COMPOSER_SYMPHONY_IDS)
     """
     if src == "alpaca":
         return get_alpaca_percentages()
     elif src == "composer":
         return get_composer_percentages()
-    # elif src == "composer_symphony":
-    #     sid = os.getenv("COMPOSER_SYMPHONY_ID", "").strip()
-    #     if not sid:
-    #         raise RuntimeError("COMPOSER_SYMPHONY_ID is required when HOLDINGS_SOURCE=composer_symphony")
-    #     pct = get_symphony_percentages(sid)
-    #     return {"percentages": pct.percentages, "assets": pct.assets, "portfolio_total": pct.portfolio_total}
     else:
         raise RuntimeError(f"Unknown TRADE_SOURCE: {src}")
 
