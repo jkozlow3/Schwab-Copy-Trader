@@ -27,14 +27,14 @@ def send_report(headline: str, body: str) -> None:
     send_email(subject, body)
 
 
-def wait_for_fills(schwab_conn, accounts) -> None:
+def wait_for_fills(schwab_conn) -> None:
     """Follow the orders until they are filled or refused. Never sends or cancels anything."""
-    open_accounts = list(accounts)
+    open_accounts = list(schwab_conn.sent_orders)
     end = time.monotonic() + CONFIRM_SECONDS
     while open_accounts and time.monotonic() < end:
         for account_num in list(open_accounts):
             try:
-                if schwab_conn.confirm_orders(account_num):
+                if schwab_conn.confirm_orders(schwab_conn.sent_orders[account_num]):
                     open_accounts.remove(account_num)
             except Exception as e:
                 logger.error(f"Could not check the orders of account {account_num}: {e!r}")
@@ -42,35 +42,70 @@ def wait_for_fills(schwab_conn, accounts) -> None:
             time.sleep(1)
 
 
-def send_trade_report(schwab_conn, results: dict, source: str) -> bool:
+def send_trade_report(schwab_conn, settings, results: dict, source: str) -> bool:
     """Email the result of every account
 
     Args:
+        settings (AccountSettings): the accounts from the .env
         results (dict): error per account number, None when there was none
 
     Returns:
         bool: True if every account succeeded
     """
-    wait_for_fills(schwab_conn, results)
+    if MODE is Modes.LIVE:
+        wait_for_fills(schwab_conn)
 
-    failures = 0
+    failures = len(settings.problems)
     lines = [f"Copied from: {source.title()}"]
-    for account_num, error in results.items():
-        orders = schwab_conn.sent_orders.pop(account_num, [])
-        if not error and any(order["status"] != "FILLED" for order in orders if not order["retried"]):
+    for account in settings.accounts:
+        error = results[account.number]
+        orders = schwab_conn.sent_orders.pop(account.number, [])
+        if (not error and MODE is Modes.LIVE
+                and any(order["status"] != "FILLED" for order in orders if not order["retried"])):
             error = "not every order was filled"
         failures += bool(error)
-        lines += ["", f"Account ending {account_num[-4:]}: " + (f"FAILURE - {error}" if error else "SUCCESS")]
+        lines += ["", f"{account.label}: " + (f"FAILURE - {error}" if error else "SUCCESS")]
         for order in orders:
             status = order["status"].lower() if order["status"].isupper() else order["status"]
             lines.append(f"  {order['side']} {order['quantity']} {order['ticker']}: {status}"
                          + (" (earlier attempt)" if order["retried"] else ""))
-        if not orders and not error and MODE is Modes.LIVE:
+        if not orders and not error:
             lines.append("  Already matched the source, no orders were needed")
+    lines += _settings_lines(settings)
 
-    if failures:
-        headline = f"FAILURE - {failures} of {len(results)} accounts"
+    total = len(settings.accounts) + len(settings.problems)
+    if not total:
+        headline = "FAILURE - no accounts to trade"
+        lines += ["", "The .env has no Schwab account that is turned on."]
+    elif failures:
+        headline = f"FAILURE - {failures} of {total} accounts"
     else:
-        headline = f"SUCCESS - all {len(results)} accounts"
+        headline = f"SUCCESS - all {total} accounts"
     send_report(headline, "\n".join(lines))
-    return not failures
+    return bool(total) and not failures
+
+
+def send_no_trades_report(settings, error) -> bool:
+    """Email that the market closed without any orders
+
+    Returns:
+        bool: True if nothing went wrong
+    """
+    if error:
+        headline, body = "FAILURE - no orders were sent", f"{error}.\nNo orders were sent."
+    else:
+        headline, body = "no changes to copy", "The source account didn't change, so no orders were sent."
+        if settings.problems:
+            headline = f"FAILURE - {len(settings.problems)} accounts have a problem in the .env"
+    send_report(headline, "\n".join([body, *_settings_lines(settings)]))
+    return not error and not settings.problems
+
+
+def _settings_lines(settings) -> list:
+    """Accounts that weren't traded because of the .env"""
+    lines = []
+    for label, problem in settings.problems:
+        lines += ["", f"{label}: FAILURE - skipped, {problem}"]
+    for label in settings.disabled:
+        lines += ["", f"{label}: turned off in the .env"]
+    return lines

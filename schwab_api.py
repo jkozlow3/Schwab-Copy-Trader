@@ -1,5 +1,6 @@
 from schwab.orders.equities import equity_buy_market, equity_sell_market
 from logger_config import setup_logger
+from accounts import Account
 from authlib.common.errors import AuthlibBaseError
 from schwab.auth import easy_client, client_from_manual_flow, client_from_token_file
 from dotenv import load_dotenv
@@ -10,7 +11,6 @@ from datetime import datetime
 from enum import Enum
 import httpx
 import math
-import time
 import os
 
 # Load environment variables from .env file
@@ -37,14 +37,6 @@ match os.getenv("MODE").lower():
         MODE = Modes.LIVE
     case _:
         MODE = Modes.DEBUG
-# Percentage of account equity to trade with (i.e. 1%-100%)
-TRADE_WITH = float(os.getenv("TRADE_WITH"))
-# In the above example, using 90% with a 500$ padding:
-#  Account equity = $100,000 * .90 = $90,000 - $500 = $89,500.  
-#  This is the amount that will be used as the starting point for all calculations when determining how many shares to purchase, etc.  
-#  This allows for some slippage, etc.
-# Minimum value for padding is $500
-PADDING = float(os.getenv("PADDING"))
 # Which way to round shares
 match os.getenv("SHARE_ROUND").lower():
     case "near":
@@ -55,12 +47,15 @@ match os.getenv("SHARE_ROUND").lower():
         raise Exception("Invalid Share Round")
 # Sell timeout
 SELL_TIMEOUT = int(os.getenv("SELL_TIMEOUT"))
-# Order timeout
+# How many seconds to wait between an account's sell and buy orders
 ORDER_WAIT = int(os.getenv("ORDER_WAIT"))
 # --------------------------------------
 
 # Order statuses that will not change anymore
 FINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "REPLACED"}
+
+class LowBalanceError(Exception):
+    """The account is empty, so trying again doesn't help"""
 
 def create_client():
     """Simple function to create a client to use
@@ -79,25 +74,6 @@ def create_client():
     else:
         return easy_client(api_key=os.getenv("SCWAHB_API_KEY"), app_secret=os.getenv("SCWAHB_SECRET_KEY"),callback_url=os.getenv("CALLBACK_URL"), token_path=os.getenv("TMP_TOKEN_PATH"))
     
-def read_in_accounts() -> set:
-    """Grabs the accounts from the env
-
-    Returns:
-        set: of Accounts
-    """
-    # Lets grab the accounts
-    accounts = os.getenv("SCHWAB_ACCOUNT_NUMS").strip()
-    # Trim accidental end commans
-    if accounts[-1] == ",":
-        accounts = accounts [:-1]
-    # Split out into a set
-    if "," in accounts:
-        accounts = set(accounts.split(","))
-    else:
-        accounts = set(accounts)
-        
-    return accounts
-
 class schwab_client:
     def __init__(self) -> None:
         self.c = create_client()
@@ -146,17 +122,19 @@ class schwab_client:
         session = hours["sessionHours"]["regularMarket"]
         return datetime.fromisoformat(session[0]["start"]), datetime.fromisoformat(session[-1]["end"])
 
-    def place_market_order(self, account_num: str, account_hash: str, side: str, ticker: str, quantity: int):
+    def place_market_order(self, account_num: str, account_hash: str, side: str, ticker: str, quantity: int) -> dict:
         """Sends one order, unless the market is closed
 
         Returns:
-            int: order id
+            dict: the order as it is kept in sent_orders
         """
+        if MODE is not Modes.LIVE:
+            raise Exception("Orders are only sent in live mode")
         if not self.market.is_open():
             raise Exception("The market is closed")
         build = equity_sell_market if side == "Sell" else equity_buy_market
         order = {"side": side, "ticker": ticker, "quantity": quantity, "id": None, "status": "no answer from Schwab",
-                 "retried": False}
+                 "retried": False, "account_hash": account_hash}
         self.sent_orders.setdefault(account_num, []).append(order)
         response = self.c.place_order(account_hash, build(symbol=ticker, quantity=quantity).build())
         if response.is_error:
@@ -164,48 +142,35 @@ class schwab_client:
         else:
             order["status"] = "not confirmed as filled"
         order["id"] = Utils(self.c, account_hash).extract_order_id(response)
-        return order["id"]
+        return order
 
-    def confirm_orders(self, account_num: str) -> bool:
-        """Looks up the orders sent for an account. Only reads, never sends anything.
+    def confirm_orders(self, orders: list) -> bool:
+        """Looks up orders that were sent. Only reads, never sends anything.
 
         Returns:
-            bool: True when no order is open anymore
+            bool: True when none of them is open anymore
         """
-        account_hash = self.get_account_hash(account_num)
         done = True
-        for order in self.sent_orders.get(account_num, []):
+        for order in orders:
             if order["id"] is None or order["status"] in FINAL_STATUSES:
                 continue
-            resp = self.c.get_order(order["id"], account_hash)
+            resp = self.c.get_order(order["id"], order["account_hash"])
             if resp.status_code == httpx.codes.OK and resp.json()["status"] in FINAL_STATUSES:
                 order["status"] = resp.json()["status"]
             else:
                 done = False
         return done
 
-    def access_to_expected_accounts(self) -> bool:
-        """Used to check if expected accounts are returned
+    def cancel_orders(self, orders: list) -> None:
+        """Cancels the orders that aren't filled"""
+        for order in orders:
+            if order["id"] is None or order["status"] in FINAL_STATUSES:
+                continue
+            try:
+                self.c.cancel_order(order["id"], order["account_hash"])
+            except Exception as e:
+                logger.error(f"Could not cancel order {order['id']}: {e!r}")
 
-        Returns:
-            bool: True/False on if expected accounts were found
-        """
-        
-        resp = self.c.get_account_numbers()
-        
-        if resp.status_code != httpx.codes.OK:
-            logger.error("!!! Failed to grab accounts !!!")
-            return False
-
-        # Lets grab the accounts we are expecting
-        expected_accounts = read_in_accounts()
-        
-        ret_accounts = set()
-        for account in resp.json():
-            ret_accounts.add(account["accountNumber"])
-
-        return ret_accounts == expected_accounts
-            
     def get_quotes(self, symbols: set):
         """Used to collected
 
@@ -216,7 +181,7 @@ class schwab_client:
         
         if resp.status_code != httpx.codes.OK:
             logger.error("!!! Failed to grab Quote information !!!")
-            return False
+            raise Exception(f"Schwab answered with error {resp.status_code} when asked for the prices")
         
         return resp.json()
 
@@ -227,7 +192,7 @@ class schwab_client:
             account_num (int): account num to get hash for
 
         Returns:
-            str/None: str when found and None when not 
+            str: the hash
         """
         resp = self.c.get_account_numbers()
         
@@ -238,76 +203,36 @@ class schwab_client:
         account_hashes = resp.json()
         # Convert the List of dictionaries into a dict
         account_hashes = {account.get("accountNumber"): account.get("hashValue") for account in account_hashes}
-        return account_hashes.get(account_num, None)
+        if account_num not in account_hashes:
+            raise Exception("Schwab doesn't list this account number for your sign-in")
+        return account_hashes[account_num]
     
-    def get_accout_details(self, account_num: int):
+    def get_accout_details(self, account_hash: str) -> dict:
         """Used to get account details
 
         Args:
-            account_num (int): account number
+            account_hash (str): hash of account
 
         Returns:
-            dict/None: dictionary of account details or None
+            dict: dictionary of account details
         """
-        account_hash = self.get_account_hash(account_num)
-
-        if account_hash is None:
-            logger.error("!!! Failed to get account hash !!!")
-            raise Exception("!!! Failed to get account hash !!!")
-        
         resp = self.c.get_account(account_hash, fields=[self.c.Account.Fields.POSITIONS])
 
         if resp.status_code != httpx.codes.OK:
             logger.error("!!! Failed to get account !!!")
             raise Exception("!!! Failed to get account !!!")
 
-        account_details = resp.json()
-        
-        return account_details
+        return resp.json()
     
-    def get_account_holdings(self, account_num: int):
-        """Used to get the holdings of an account
-
-        Args:
-            account_num (int): account number
-
-        Returns:
-            dict/None: dictionary of holdings or None
-        """
-        details = self.get_accout_details(account_num)
-        
-        if details is None:
-            raise Exception("!!! Failed to get account details !!!")
-        
-        return details["securitiesAccount"]["positions"]
-    
-    def get_account_holding_value(self, account_num: int):
-        """Used to collect the value of the 
-
-        Args:
-            account_num (str): hash of account to interact with
-        """
-        details = self.get_accout_details(account_num)
-        
-        if details is None:
-            raise Exception("!!! Failed to get account details !!!")
-        
-        return details["securitiesAccount"]["currentBalances"]["liquidationValue"]
-    
-    def get_current_holdings(self, account_num: int):
+    def get_current_holdings(self, details: dict) -> dict:
         """Used to get the current holdings of an account
 
         Args:
-            account_num (int): account number
+            details (dict): account details
 
         Returns:
-            dict/None: dictionary of holdings or None
+            dict: dictionary of holdings
         """
-        details = self.get_accout_details(account_num)
-        
-        if details is None:
-            raise Exception("!!! Failed to get account details !!!")
-        
         stocks = {}
         
         if details["securitiesAccount"].get("positions") is None:
@@ -318,44 +243,47 @@ class schwab_client:
         
         return stocks
     
-    def get_account_trade_value(self, account_num: int):
+    def get_account_trade_value(self, account: Account, details: dict) -> float:
         """Used to find how much of the account to trade with
 
         Args:
-            account_num (int): account number
+            account (Account): account with its TRADE_WITH and PADDING
+            details (dict): account details
 
         Returns:
-            int/None: int value or None if not found
+            float: value to trade with
         """
-        account_total = self.get_account_holding_value(account_num)
-
-        if account_total is None:
-            logger.error("!!! Failed to get account hash !!!")
-            raise Exception("!!! Failed to get account hash !!!")
+        account_total = details["securitiesAccount"]["currentBalances"]["liquidationValue"]
         
         if account_total < 1.0:
             logger.error("!!! Account has to low of a balance !!!")
-            raise Exception("!!! Account has to low of a balance !!!")
+            raise LowBalanceError("!!! Account has to low of a balance !!!")
         
-        logger.info(f"\nAccount Total: {account_total} Trading with: {TRADE_WITH}% Padding: {PADDING}\nCalculated Trade Value: {round(account_total * (TRADE_WITH/100) - PADDING, 2)}\nCalculation: (Account Total * (Trading With/100) - Padding) Rounded to two decimals")
-        return round(account_total * (TRADE_WITH/100) - PADDING, 2)
+        logger.info(f"\nAccount Total: {account_total} Trading with: {account.trade_with}% Padding: {account.padding}\nCalculated Trade Value: {round(account_total * (account.trade_with/100) - account.padding, 2)}\nCalculation: (Account Total * (Trading With/100) - Padding) Rounded to two decimals")
+        trade_value = round(account_total * (account.trade_with/100) - account.padding, 2)
+        
+        # A value below zero would turn into orders for a negative number of shares
+        if trade_value < 0:
+            raise LowBalanceError(f"The padding of ${account.padding} is more than there is to trade with")
+        
+        return trade_value
 
-    def breakdown_account_by_quotes(self, account_num: int, percentages: dict) -> dict:
+    def breakdown_account_by_quotes(self, account: Account, total: float, percentages: dict, ticker_data: dict) -> dict:
         """Used to breakout an accounts value by the percentages from Alpaca, TRADE_WITH, and PADDING
 
         Args:
-            account_num (str): num of account to interact with
+            account (Account): account to calculate
+            total (float): value to trade with
             percentages (dict): Percentage breakdown from Alpaca
+            ticker_data (dict): Quote of every ticker
 
         Returns:
             dict: Breakdown of the amount of each ticker to buy
         """
         logger.info(f"\n=== \nPercentages being used for breakdown \n{pformat(percentages)}\n===")
         
-        total = self.get_account_trade_value(account_num)
-        
         # --------------------------------- 
-        # COMPOSER ONLY FUNCTIONALITY
+ # COMPOSER ONLY FUNCTIONALITY
         if percentages.get("$USD") is not None:
             logger.info("!!! Found $USD in assets, Extra Padding will be used !!!")
             extra_padding = percentages.pop("$USD", None)
@@ -370,11 +298,7 @@ class schwab_client:
             if stock != "checksum":
                 check_sum += percentages[stock]
         
-        logger.info(f"\n=== \n(What will be applied to Schwab account)\nBreaking down account {account_num} using account value of ${total}\nChecksum: {round(check_sum, 2)}\nBreakdown:\n{pformat(percentages)}\n===")
-        
-        ticker_quotes = {key for key in percentages.keys()}
-        ticker_quotes.remove("checksum")
-        ticker_data = self.get_quotes(ticker_quotes)
+        logger.info(f"\n=== \n(What will be applied to Schwab account)\nBreaking down account {account.number} using account value of ${total}\nChecksum: {round(check_sum, 2)}\nBreakdown:\n{pformat(percentages)}\n===")
         
         buy_amounts = {}
         quotes = {}
@@ -397,157 +321,45 @@ class schwab_client:
         
         return buy_amounts
 
-    def check_orders_for_completion(self, account_num: str, orders: list):
-        """Used to check for orders
+    def send_orders(self, account_num: str, account_hash: str, side: str, tickers: dict) -> list:
+        """Used to sell or buy tickers
 
         Args:
-            account_hash (str): hash of account to interact with
-        """
-        account_hash = self.get_account_hash(account_num)
-        
-        if account_hash is None:
-            return False
-        
-        order_details = []
-        for order in orders:
-            order_details.append(self.c.get_order(order, account_hash).json())
-        
-        for order in order_details:
-            if order["status"] != "FILLED":
-                return False
-            
-        return True
+            side (str): Sell or Buy
+            tickers (dict): dictionary of tickers and how many shares to sell or buy
 
-    def sell_tickers(self, account_num: int, tickers: dict):
-        """Used to sell tickers
-
-        Args:
-            account_num (int): account number
-            tickers (dict): dictionary of tickers to sell
+        Returns:
+            list: the orders sent
         """
-        account_hash = self.get_account_hash(account_num)
-        
-        if account_hash is None:
-            return False
-        
         orders = []
         for ticker, quantity in tickers.items():
             if quantity == 0:
                 logger.info(f"!!! Skipping {ticker} as quantity is 0 !!!")
                 continue
-            logger.info(f"!!! Selling {quantity} of {ticker} !!!")
-            orders.append(self.place_market_order(account_num, account_hash, "Sell", ticker, quantity))
+            logger.info(f"!!! {side} {quantity} of {ticker} in {account_num} !!!")
+            orders.append(self.place_market_order(account_num, account_hash, side, ticker, quantity))
         
         return orders
 
-    def buy_tickers(self, account_num: int, tickers: dict):
-        """Used to buy tickers
+def find_differences(old: dict, new: dict) -> tuple:
+    """Used to find the orders that turn the old holdings into the new ones
 
-        Args:
-            account_num (int): account number
-            tickers (dict): dictionary of tickers to buy
-        """
-        account_hash = self.get_account_hash(account_num)
-        
-        if account_hash is None:
-            return False
-        
-        orders = []
-        for ticker, quantity in tickers.items():
-            if quantity == 0:
-                logger.info(f"!!! Skipping {ticker} as quantity is 0 !!!")
-                continue
-            logger.info(f"!!! Buying {quantity} of {ticker} !!!")
-            orders.append(self.place_market_order(account_num, account_hash, "Buy", ticker, quantity))
-        
-        return
+    Returns:
+        tuple: (shares to sell per ticker, shares to buy per ticker)
+    """
+    logger.info(f"=== Old Holdings ===\n{pformat(old)}")
+    logger.info(f"=== New Holdings ===\n {pformat(new)}")
 
-    def buy_tickers_for_the_day(self, account_num: int, tickers: dict):
-        """Buy orders for the day based on alpaca changes
+    sells = {key: old[key] for key in old if key not in new}
+    buys = {key: new[key] for key in new if key not in old}
+    for key in old:
+        if key in new and new[key] > old[key]:
+            buys[key] = new[key] - old[key]
+        elif key in new and new[key] < old[key]:
+            sells[key] = old[key] - new[key]
 
-        Args:
-            account_hash (str): hash of account to interact with
-            tickers (dict): Dictionary of new tickers to buy
-        """
-
-        # For the report: anything sent before now belongs to an attempt that failed
-        for order in self.sent_orders.get(account_num, []):
-            order["retried"] = True
-
-        old = self.get_current_holdings(account_num)
-        new = tickers
-        logger.info(f"=== Old Holdings ===\n{pformat(old)}")
-        logger.info(f"=== New Holdings ===\n {pformat(new)}")
-        
-        added_keys = {key: new[key] for key in new if key not in old}
-        removed_keys = {key: old[key] for key in old if key not in new}
-        changed_keys = {key: {'old': old[key], 'new': new[key]} for key in old if key in new and old[key] != new[key]}
-        
-        differences = {
-            "added": added_keys,
-            "removed": removed_keys,
-            "changed": changed_keys
-        }
-        logger.info(f"=== Differences between old and new holdings ===\n{pformat(differences)}")
-        # Log the orders submitted for sells
-        # Execute sell orders
-        
-        for key in changed_keys:
-            new = changed_keys[key]["new"]
-            old = changed_keys[key]["old"]
-            logger.info("Adjusting added/removed keys")
-            if new > old:
-                logger.info(f"Adding {key} to added keys old holdings: {old} new holdings: {new}")
-                if added_keys.get(key) is not None:
-                    added_keys[key] += new - old
-                else:
-                    added_keys[key] = new - old
-            elif new < old:
-                logger.info(f"Adding {key} to removed keys old holdings: {old} new holdings: {new}")
-                if removed_keys.get(key) is not None:
-                    removed_keys[key] += old - new
-                else:
-                    removed_keys[key] = old - new
-        
-        adjusted_differences = {
-            "added": added_keys,
-            "removed": removed_keys
-        }
-        
-        logger.info(f"=== (Adjusted) Differences between old and new holdings ===\n{pformat(adjusted_differences)}")
-        
-        if MODE is Modes.DEBUG:
-            logger.info("!!! Debug Mode Skipping Buy/Sell Orders !!!")
-        elif MODE is Modes.LIVE:
-            count = SELL_TIMEOUT
-            
-            sell_orders = self.sell_tickers(account_num, removed_keys)
-            if sell_orders is not None:
-                logger.info(f"!!! Sell Order IDs: {pformat(sell_orders)} !!!")
-                while self.check_orders_for_completion(account_num, sell_orders) is False:
-                    if count == 0:
-                        logger.error("!!! Aborting Sell Orders !!!")
-                        print("!!! Aborting Sell Orders !!!")
-                        for order in sell_orders:
-                            self.c.cancel_order(order, self.get_account_hash(account_num))
-                        raise Exception(f"!!! Failed to complete sell orders in under {SELL_TIMEOUT} seconds !!!")
-                    count -= 1
-                    logger.info("Checking for sell orders completion")
-                    time.sleep(1)
-            logger.info("--- Sell Orders Completed ---")
-            
-            logger.info(f"--- Going to sleep for {ORDER_WAIT} between orders ---")
-            time.sleep(ORDER_WAIT)
-            
-            logger.info("--- Starting Buy Orders ---")
-            buy_orders = self.buy_tickers(account_num, added_keys)
-            if buy_orders is not None:
-                logger.info(f"!!! Buy Order IDs: {pformat(buy_orders)} !!!")
-                while self.check_orders_for_completion(account_num, buy_orders) is False:
-                    logger.info("Checking for buy orders completion")
-                    time.sleep(1)
-        else:
-            pass
+    logger.info(f"=== Differences between old and new holdings ===\n{pformat({'sell': sells, 'buy': buys})}")
+    return sells, buys
 
 if __name__ == '__main__':
     pass

@@ -31,7 +31,7 @@ def _get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             "Authorization": f"Bearer {COMPOSER_API_SECRET}",
             "accept": "application/json",
         }
-    with httpx.Client(timeout=30.0) as client:
+    with httpx.Client(timeout=10.0) as client:
         resp = client.get(url, headers=headers)
         if resp.status_code >= 400:
             raise RuntimeError(f"Composer GET {path} failed: {resp.status_code} {resp.text[:300]}")

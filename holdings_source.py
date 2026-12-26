@@ -6,6 +6,7 @@ from logger_config import setup_logger
 from dotenv import load_dotenv
 from typing import Dict, Any
 from pprint import pformat
+import threading
 import time
 import yaml
 import os
@@ -18,28 +19,60 @@ SAVED_POS_FILE = "./saved_pos.yaml"
 # looks like a change. A program that keeps running would trade twice, so then there is no backup.
 QUIT_AFTER_TRADE = os.getenv("QUIT_AFTER_TRADE", "").lower() == "true"
 BACKUP_TRADE_SOURCE = os.getenv("BACKUP_TRADE_SOURCE", "").lower().strip() if QUIT_AFTER_TRADE else ""
-# How long we want to wait before trying TRADE_SOURCE a second time
+# How many more times we want to try TRADE_SOURCE before using the backup
+SOURCE_RETRIES = int(os.getenv("SOURCE_RETRIES") or 1)
+# How long we want to wait before each of those tries
 BACKUP_FAILOVER_SECONDS = int(os.getenv("BACKUP_FAILOVER_SECONDS") or 10)
 
+# The longest one try of TRADE_SOURCE may take, so that a hanging connection can't use up the time before the close
+READ_LIMIT_SECONDS = 10
+
+def read_with_limit(src: str) -> Dict[str, Any]:
+    """read_source, but raises if there is no complete answer within READ_LIMIT_SECONDS"""
+    answer: Dict[str, Any] = {}
+
+    def read():
+        try:
+            answer["holdings"] = read_source(src)
+        except Exception as e:
+            answer["error"] = e
+
+    started = time.monotonic()
+    # A daemon, so that a read that never ends can't keep the program open
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(READ_LIMIT_SECONDS)
+    if "error" in answer:
+        raise answer["error"]
+    if "holdings" not in answer:
+        raise TimeoutError(f"no answer within {READ_LIMIT_SECONDS} seconds")
+    logger.info(f"{src.title()} answered in {time.monotonic() - started:.1f} seconds")
+    print(f"{src.title()} answered in {time.monotonic() - started:.1f} seconds")
+    return answer["holdings"]
+
 def get_percentages() -> Dict[str, Any]:
-    """Return the holdings of TRADE_SOURCE, or of BACKUP_TRADE_SOURCE if that fails twice.
+    """Return the holdings of TRADE_SOURCE, or of BACKUP_TRADE_SOURCE if every try fails.
 
     "source" in the result tells which one was read.
     """
     src = (os.getenv("TRADE_SOURCE", "None Found")).lower().strip()
-    try:
-        return {**read_source(src), "source": src}
-    except Exception as e:
-        logger.error(f"Could not read {src}, trying again in {BACKUP_FAILOVER_SECONDS} seconds: {e}")
-        print(f"Could not read {src}, trying again in {BACKUP_FAILOVER_SECONDS} seconds: {e}")
-    time.sleep(BACKUP_FAILOVER_SECONDS)
-    try:
-        return {**read_source(src), "source": src}
-    except Exception as e:
-        error = f"{src.title()} could not be read: {e}"
-        logger.error(error)
-        if not BACKUP_TRADE_SOURCE:
-            raise RuntimeError(error) from e
+    tries_left = SOURCE_RETRIES
+    while True:
+        try:
+            return {**read_with_limit(src), "source": src}
+        except Exception as e:
+            source_error = e
+        if tries_left <= 0:
+            break
+        tries_left -= 1
+        logger.error(f"Could not read {src}, trying again in {BACKUP_FAILOVER_SECONDS} seconds: {source_error}")
+        print(f"Could not read {src}, trying again in {BACKUP_FAILOVER_SECONDS} seconds: {source_error}")
+        time.sleep(BACKUP_FAILOVER_SECONDS)
+
+    error = f"{src.title()} could not be read: {source_error}"
+    logger.error(error)
+    if not BACKUP_TRADE_SOURCE:
+        raise RuntimeError(error) from source_error
 
     logger.info(f"Using the backup source {BACKUP_TRADE_SOURCE}")
     print(f"Using the backup source {BACKUP_TRADE_SOURCE}")
