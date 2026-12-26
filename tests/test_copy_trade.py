@@ -395,12 +395,11 @@ def test_unanswered_status_check_does_not_repeat_the_sells(world, monkeypatch):
     assert world.schwab.sent("11111111") == world.schwab.sent("22222222") == SWITCH
 
 
-def test_retry_that_can_not_finish_before_the_close_is_not_started(world):
-    """It could sell and then be too late to buy"""
-    world.time = world.time.replace(minute=59, second=0)
-    world.schwab.place_hook = lambda order, n: httpx.Response(400) if n <= 2 else None
+def test_no_more_retries_after_the_close(world):
+    world.time = world.time.replace(minute=59)
+    world.schwab.place_hook = lambda order, n: httpx.Response(400)
     assert not run()
-    assert world.schwab.attempts == 2 and world.schwab.orders == []
+    assert world.time.strftime("%H:%M") == "16:00"
     assert "refused by Schwab" in only_email(world)[1]
 
 

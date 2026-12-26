@@ -18,9 +18,6 @@ RETRY = int(os.getenv("RETRY"))
 RETRY_WAIT = int(os.getenv("RETRY_WAIT") or 30)
 # The longest a retry waits for the account's earlier orders to be filled or refused
 PERIOD = int(os.getenv("PERIOD"))
-# How many seconds a retry needs to get through its sells and its buys, with 20 for the requests themselves.
-# With less time left it could sell without being able to buy.
-RETRY_NEEDS = SELL_TIMEOUT + ORDER_WAIT + 20
 
 
 @dataclass
@@ -49,9 +46,8 @@ def copy_to_accounts(schwab_conn, accounts: list, percentages: dict) -> dict:
     for attempt in range(RETRY + 1):
         if attempt:
             _wait_before_retry(schwab_conn, pending)
-            if MODE is Modes.LIVE and schwab_conn.market.seconds_until_close() < RETRY_NEEDS:
-                logger.error("The market closes too soon to try again")
-                print("The market closes too soon to try again")
+            if MODE is Modes.LIVE and not schwab_conn.market.is_open():
+                logger.error("The market is closed, not trying again")
                 break
         errors = _trade_once(schwab_conn, pending, percentages)
         results.update({account.number: str(errors[account.number]) or repr(errors[account.number])
