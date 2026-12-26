@@ -1,8 +1,9 @@
+from accounts import read_accounts
 from holdings_source import check_for_change, get_percentages, save_changes
 from logger_config import setup_logger
 from market_hours import MarketHours
 from schwab_api import MODE, Modes, schwab_client
-from report import send_report, send_trade_report
+from report import send_no_trades_report, send_report, send_trade_report
 from dotenv import load_dotenv
 from copy import deepcopy
 import multiprocess
@@ -78,6 +79,16 @@ def close_program(success: bool):
     logger.info("=== Closing ===")
     sys.exit(0 if success else 1)
 
+def show_accounts(settings):
+    """Show at the start which accounts will be traded, so that a mistake in the .env stands out"""
+    lines = [f"{account.label}: trades with {account.trade_with:g}%, padding ${account.padding:,.2f}"
+             for account in settings.accounts]
+    lines += [f"{label}: turned off in the .env" for label in settings.disabled]
+    lines += [f"{label}: SKIPPED - {problem}" for label, problem in settings.problems]
+    for line in lines or ["No Schwab accounts found in the .env"]:
+        print(line)
+        logger.info(line)
+
 def main():
     print(f"Version: {__version__}")
     print(f"Mode: {os.getenv("MODE").lower()}")
@@ -86,6 +97,8 @@ def main():
     # Knows the usual hours until Schwab is connected
     market = MarketHours()
     failed_account = set()
+    settings = read_accounts()
+    show_accounts(settings)
     while True:
         if len(failed_account) > 0:
             logger.error("\n!!! Some accounts have failed !!!\n")
@@ -132,14 +145,15 @@ def main():
             success = False
             # Error per account, None when there was none
             results = {}
-            for account_num in os.getenv('SCHWAB_ACCOUNT_NUMS').replace(" ", "").split(","):
+            for account in settings.accounts:
+                account_num = account.number
                 if account_num in failed_account:
                     logger.error(f"Account Num: {account_num} is in being skipped due to failure")
                     results[account_num] = "skipped because it failed earlier"
                     continue
                 try:
                     print(f"Buying Tickers in Account Num: {account_num}")
-                    schwab_conn.buy_tickers_for_the_day(account_num, schwab_conn.breakdown_account_by_quotes(account_num, deepcopy(todays_perctanges["percentages"])))
+                    schwab_conn.buy_tickers_for_the_day(account_num, schwab_conn.breakdown_account_by_quotes(account, deepcopy(todays_perctanges["percentages"])))
                     success = True
                     results[account_num] = None
                 except Exception as e:
@@ -153,7 +167,7 @@ def main():
                     # Lets retry the action RETRY times
                     for i in range(RETRY):
                         try:
-                            schwab_conn.buy_tickers_for_the_day(account_num, schwab_conn.breakdown_account_by_quotes(account_num, deepcopy(todays_perctanges["percentages"])))
+                            schwab_conn.buy_tickers_for_the_day(account_num, schwab_conn.breakdown_account_by_quotes(account, deepcopy(todays_perctanges["percentages"])))
                             success = True
                             results[account_num] = None
                             break
@@ -171,15 +185,11 @@ def main():
             if success:
                 logger.info("\n=== Trades Executed ===\n")
                 print("Trades Executed")
-            all_good = send_trade_report(schwab_conn, results, todays_perctanges["source"])
+            all_good = send_trade_report(schwab_conn, settings, results, todays_perctanges["source"])
             if QUIT_AFTER_TRADE or MODE is Modes.DEBUG:
                 close_program(all_good)
         elif QUIT_AFTER_TRADE and market.is_over():
-            if error:
-                send_report("FAILURE - no orders were sent", f"{error}.\nNo orders were sent.")
-            else:
-                send_report("no changes to copy", "The source account didn't change, so no orders were sent.")
-            close_program(error is None)
+            close_program(send_no_trades_report(settings, error))
         print("Awaiting Changes")
         time.sleep(PERIOD)
 

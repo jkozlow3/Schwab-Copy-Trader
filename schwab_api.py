@@ -1,5 +1,6 @@
 from schwab.orders.equities import equity_buy_market, equity_sell_market
 from logger_config import setup_logger
+from accounts import Account
 from authlib.common.errors import AuthlibBaseError
 from schwab.auth import easy_client, client_from_manual_flow, client_from_token_file
 from dotenv import load_dotenv
@@ -37,14 +38,6 @@ match os.getenv("MODE").lower():
         MODE = Modes.LIVE
     case _:
         MODE = Modes.DEBUG
-# Percentage of account equity to trade with (i.e. 1%-100%)
-TRADE_WITH = float(os.getenv("TRADE_WITH"))
-# In the above example, using 90% with a 500$ padding:
-#  Account equity = $100,000 * .90 = $90,000 - $500 = $89,500.  
-#  This is the amount that will be used as the starting point for all calculations when determining how many shares to purchase, etc.  
-#  This allows for some slippage, etc.
-# Minimum value for padding is $500
-PADDING = float(os.getenv("PADDING"))
 # Which way to round shares
 match os.getenv("SHARE_ROUND").lower():
     case "near":
@@ -79,25 +72,6 @@ def create_client():
     else:
         return easy_client(api_key=os.getenv("SCWAHB_API_KEY"), app_secret=os.getenv("SCWAHB_SECRET_KEY"),callback_url=os.getenv("CALLBACK_URL"), token_path=os.getenv("TMP_TOKEN_PATH"))
     
-def read_in_accounts() -> set:
-    """Grabs the accounts from the env
-
-    Returns:
-        set: of Accounts
-    """
-    # Lets grab the accounts
-    accounts = os.getenv("SCHWAB_ACCOUNT_NUMS").strip()
-    # Trim accidental end commans
-    if accounts[-1] == ",":
-        accounts = accounts [:-1]
-    # Split out into a set
-    if "," in accounts:
-        accounts = set(accounts.split(","))
-    else:
-        accounts = set(accounts)
-        
-    return accounts
-
 class schwab_client:
     def __init__(self) -> None:
         self.c = create_client()
@@ -184,28 +158,6 @@ class schwab_client:
                 done = False
         return done
 
-    def access_to_expected_accounts(self) -> bool:
-        """Used to check if expected accounts are returned
-
-        Returns:
-            bool: True/False on if expected accounts were found
-        """
-        
-        resp = self.c.get_account_numbers()
-        
-        if resp.status_code != httpx.codes.OK:
-            logger.error("!!! Failed to grab accounts !!!")
-            return False
-
-        # Lets grab the accounts we are expecting
-        expected_accounts = read_in_accounts()
-        
-        ret_accounts = set()
-        for account in resp.json():
-            ret_accounts.add(account["accountNumber"])
-
-        return ret_accounts == expected_accounts
-            
     def get_quotes(self, symbols: set):
         """Used to collected
 
@@ -318,16 +270,16 @@ class schwab_client:
         
         return stocks
     
-    def get_account_trade_value(self, account_num: int):
+    def get_account_trade_value(self, account: Account):
         """Used to find how much of the account to trade with
 
         Args:
-            account_num (int): account number
+            account (Account): account with its TRADE_WITH and PADDING
 
         Returns:
             int/None: int value or None if not found
         """
-        account_total = self.get_account_holding_value(account_num)
+        account_total = self.get_account_holding_value(account.number)
 
         if account_total is None:
             logger.error("!!! Failed to get account hash !!!")
@@ -337,14 +289,14 @@ class schwab_client:
             logger.error("!!! Account has to low of a balance !!!")
             raise Exception("!!! Account has to low of a balance !!!")
         
-        logger.info(f"\nAccount Total: {account_total} Trading with: {TRADE_WITH}% Padding: {PADDING}\nCalculated Trade Value: {round(account_total * (TRADE_WITH/100) - PADDING, 2)}\nCalculation: (Account Total * (Trading With/100) - Padding) Rounded to two decimals")
-        return round(account_total * (TRADE_WITH/100) - PADDING, 2)
+        logger.info(f"\nAccount Total: {account_total} Trading with: {account.trade_with}% Padding: {account.padding}\nCalculated Trade Value: {round(account_total * (account.trade_with/100) - account.padding, 2)}\nCalculation: (Account Total * (Trading With/100) - Padding) Rounded to two decimals")
+        return round(account_total * (account.trade_with/100) - account.padding, 2)
 
-    def breakdown_account_by_quotes(self, account_num: int, percentages: dict) -> dict:
+    def breakdown_account_by_quotes(self, account: Account, percentages: dict) -> dict:
         """Used to breakout an accounts value by the percentages from Alpaca, TRADE_WITH, and PADDING
 
         Args:
-            account_num (str): num of account to interact with
+            account (Account): account with its TRADE_WITH and PADDING
             percentages (dict): Percentage breakdown from Alpaca
 
         Returns:
@@ -352,7 +304,7 @@ class schwab_client:
         """
         logger.info(f"\n=== \nPercentages being used for breakdown \n{pformat(percentages)}\n===")
         
-        total = self.get_account_trade_value(account_num)
+        total = self.get_account_trade_value(account)
         
         # --------------------------------- 
         # COMPOSER ONLY FUNCTIONALITY
@@ -370,7 +322,7 @@ class schwab_client:
             if stock != "checksum":
                 check_sum += percentages[stock]
         
-        logger.info(f"\n=== \n(What will be applied to Schwab account)\nBreaking down account {account_num} using account value of ${total}\nChecksum: {round(check_sum, 2)}\nBreakdown:\n{pformat(percentages)}\n===")
+        logger.info(f"\n=== \n(What will be applied to Schwab account)\nBreaking down account {account.number} using account value of ${total}\nChecksum: {round(check_sum, 2)}\nBreakdown:\n{pformat(percentages)}\n===")
         
         ticker_quotes = {key for key in percentages.keys()}
         ticker_quotes.remove("checksum")
