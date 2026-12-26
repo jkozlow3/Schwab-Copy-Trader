@@ -47,7 +47,7 @@ jobs:
           grep -q "45% on: 2027-10-07, 2027-10-08" copy_trade.txt
           grep -q "My second account: SKIPPED - ACCOUNT_2_NUMBER is missing" copy_trade.txt
           # A .env from before the account sections, with SCHWAB_ACCOUNT_NUMS and the keys misspelled
-          mkdir old && (cd old && grep -v "^ACCOUNT_\|^RETRY_WAIT\|^SOURCE_RETRIES" ../.env |
+          mkdir old && (cd old && grep -v "^ACCOUNT_\|^RETRY_WAIT\|^SOURCE_RE\|^SOURCE_TIMEOUT" ../.env |
               sed -e "s/^SCHWAB_API_KEY.*/SCWAHB_API_KEY = 'old-spelling'/" -e "s/^SCHWAB_SECRET_KEY/SCWAHB_SECRET_KEY/" > .env
             printf "SCHWAB_ACCOUNT_NUMS = '11112222,33334444'\nTRADE_WITH = 100\nPADDING = 100.00\n" >> .env
             timeout 60 ../../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true

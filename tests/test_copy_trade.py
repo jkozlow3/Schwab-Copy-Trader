@@ -471,7 +471,7 @@ def test_source_retries(world, monkeypatch, retries):
 
 
 def test_source_that_hangs_is_given_up(world, monkeypatch):
-    monkeypatch.setattr(holdings_source, "READ_LIMIT_SECONDS", 0.05)
+    monkeypatch.setattr(holdings_source, "SOURCE_TIMEOUT", 0.05)
     never = threading.Event()
     monkeypatch.setattr(holdings_source, "get_composer_percentages", lambda: never.wait(10))
     assert holdings_source.get_percentages()["source"] == "alpaca"
