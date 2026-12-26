@@ -33,7 +33,7 @@ except Exception as e:
                f"Please check the global settings in the .env.\n\nError: {e!r}")
     sys.exit(1)
 
-__version__ = "2026.12.26"
+__version__ = "2026.12.26.2"
 
 logger = setup_logger('copy_trade', 'logs/copy_trade.log')
 

@@ -57,6 +57,10 @@ FINAL_STATUSES = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "REPLACED"}
 class LowBalanceError(Exception):
     """The account is empty, so trying again doesn't help"""
 
+def schwab_key(name: str):
+    """A Schwab key from the .env, such as API_KEY for SCHWAB_API_KEY. Older .env files spell it SCWAHB_API_KEY."""
+    return os.getenv(f"SCHWAB_{name}") or os.getenv(f"SCWAHB_{name}")
+
 def create_client():
     """Simple function to create a client to use
 
@@ -67,12 +71,12 @@ def create_client():
         if os.path.exists(os.getenv("TMP_TOKEN_PATH")):
             # If we have a token lets use it
             return client_from_token_file(token_path=os.getenv("TMP_TOKEN_PATH"), 
-                                        api_key=os.getenv("SCWAHB_API_KEY"),
-                                        app_secret=os.getenv("SCWAHB_SECRET_KEY"))
+                                        api_key=schwab_key("API_KEY"),
+                                        app_secret=schwab_key("SECRET_KEY"))
         else:
-            return client_from_manual_flow(api_key=os.getenv("SCWAHB_API_KEY"), app_secret=os.getenv("SCWAHB_SECRET_KEY"),callback_url=os.getenv("CALLBACK_URL"), token_path=os.getenv("TMP_TOKEN_PATH"))
+            return client_from_manual_flow(api_key=schwab_key("API_KEY"), app_secret=schwab_key("SECRET_KEY"),callback_url=os.getenv("CALLBACK_URL"), token_path=os.getenv("TMP_TOKEN_PATH"))
     else:
-        return easy_client(api_key=os.getenv("SCWAHB_API_KEY"), app_secret=os.getenv("SCWAHB_SECRET_KEY"),callback_url=os.getenv("CALLBACK_URL"), token_path=os.getenv("TMP_TOKEN_PATH"))
+        return easy_client(api_key=schwab_key("API_KEY"), app_secret=schwab_key("SECRET_KEY"),callback_url=os.getenv("CALLBACK_URL"), token_path=os.getenv("TMP_TOKEN_PATH"))
     
 class schwab_client:
     def __init__(self) -> None:
