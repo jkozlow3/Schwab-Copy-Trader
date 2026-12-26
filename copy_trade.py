@@ -21,6 +21,8 @@ try:
     # --------------------------------------
     # How often we want to check for changes
     PERIOD = int(os.getenv('PERIOD'))
+    # How long we want to wait after an error before trading, such as no connection to Schwab
+    CONNECT_RETRY_WAIT = int(os.getenv('CONNECT_RETRY_WAIT') or PERIOD)
     # How long we want to wait after changes are detected
     CHANGE_WAIT = int(os.getenv('CHANGE_WAIT'))
     # Do we want to automatically shut off the script after a certain time?
@@ -33,7 +35,7 @@ except Exception as e:
                f"Please check the global settings in the .env.\n\nError: {e!r}")
     sys.exit(1)
 
-__version__ = "2026.12.26.4"
+__version__ = "2026.12.26.5"
 
 logger = setup_logger('copy_trade', 'logs/copy_trade.log')
 
@@ -189,7 +191,7 @@ def main():
             close_program(send_trade_report(settings, reports, source, error) if reports
                           else send_no_trades_report(settings, error))
         print("Awaiting Changes")
-        time.sleep(PERIOD)
+        time.sleep(CONNECT_RETRY_WAIT if error else PERIOD)
 
 # How we run the copy trade method
 if __name__ == '__main__':

@@ -74,3 +74,16 @@ except Exception as e: print(type(e).__name__, time.monotonic() - started < 1.4)
                             env={**{k: v for k, v in os.environ.items() if "proxy" not in k.lower()}, "SOURCE_TIMEOUT": seconds, "COMPOSER_API_SECRET": "x",
                                  "PYTHONPATH": str(Path(__file__).parent.parent)})
     assert result.stdout.strip() == ("{'ok': 1}" if answers else "ReadTimeout True"), result.stderr
+
+
+@pytest.mark.parametrize("settings, expected", [
+    ({}, "60 60 60"),
+    ({"CONNECT_RETRY_WAIT": "", "OPEN_ORDER_WAIT": ""}, "60 60 60"),
+    ({"CONNECT_RETRY_WAIT": "10", "OPEN_ORDER_WAIT": "45"}, "60 10 45"),
+])
+def test_wait_settings(tmp_path, settings, expected):
+    code = "import copy_trade as c, trading as t; print(c.PERIOD, c.CONNECT_RETRY_WAIT, t.OPEN_ORDER_WAIT)"
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True,
+                            env={**{k: v for k, v in os.environ.items() if k not in ("CONNECT_RETRY_WAIT", "OPEN_ORDER_WAIT")},
+                                 "PERIOD": "60", **settings, "PYTHONPATH": str(Path(__file__).parent.parent)})
+    assert result.stdout.strip() == expected, result.stderr

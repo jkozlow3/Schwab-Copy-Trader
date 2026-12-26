@@ -361,6 +361,22 @@ def test_backup_is_used_if_the_symphonies_can_not_be_read(world, symphonies):
 
 # --------------------------------- Problems before trading
 
+def test_waits_after_an_error_and_between_checks(world, monkeypatch):
+    """An error is tried again after CONNECT_RETRY_WAIT, without checking for changes more often than every PERIOD"""
+    monkeypatch.setattr(copy_trade, "PERIOD", 60)
+    monkeypatch.setattr(copy_trade, "CONNECT_RETRY_WAIT", 10)
+    save(world.composer)
+    waits, reads = [], len(world.reads)
+    sleep = world.sleep
+    monkeypatch.setattr(copy_trade.time, "sleep", lambda seconds: (waits.append(seconds), sleep(seconds)))
+    world.schwab.outages = [500, 500]
+    assert run()
+    assert waits[:2] == [10, 10] and set(waits[2:]) == {60}
+    # Nothing was read from the source until Schwab was connected
+    assert len(world.reads) - reads == len(waits) - 2 + 1
+    assert world.schwab.orders == []
+
+
 def test_short_outages_are_retried(world):
     failures = iter([httpx.ConnectError("down"), OSError("disk")])
 
@@ -540,7 +556,7 @@ def test_retry_comes_after_the_other_accounts(world):
 
 def test_retry_waits_for_an_order_that_is_still_open(world, monkeypatch):
     """SPY is bought, but fills late, and TQQQ is refused. The retry must not buy SPY again."""
-    monkeypatch.setattr(trading, "PERIOD", 60)
+    monkeypatch.setattr(trading, "OPEN_ORDER_WAIT", 60)
     monkeypatch.setenv("SCHWAB_ACCOUNT_NUMS", "11111111")
     world.composer = composer(SPY=50.0, TQQQ=50.0)
     account = world.schwab.accounts["11111111"]

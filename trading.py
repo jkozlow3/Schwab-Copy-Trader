@@ -17,7 +17,7 @@ RETRY = int(os.getenv("RETRY"))
 # How many seconds we want to wait before each retry
 RETRY_WAIT = int(os.getenv("RETRY_WAIT") or 30)
 # The longest a retry waits for the account's earlier orders to be filled or refused
-PERIOD = int(os.getenv("PERIOD"))
+OPEN_ORDER_WAIT = int(os.getenv("OPEN_ORDER_WAIT") or 60)
 
 
 @dataclass
@@ -65,7 +65,7 @@ def _wait_before_retry(schwab_conn, accounts: list) -> None:
     names = ", ".join(account.label for account in accounts)
     logger.info(f"Trying again in {RETRY_WAIT} seconds: {names}")
     print(f"Trying again in {RETRY_WAIT} seconds: {names}")
-    give_up = time.monotonic() + max(RETRY_WAIT, PERIOD)
+    give_up = time.monotonic() + max(RETRY_WAIT, OPEN_ORDER_WAIT)
     time.sleep(RETRY_WAIT)
     orders = [order for account in accounts for order in schwab_conn.sent_orders.get(account.number, [])]
     while not _settled(schwab_conn, orders) and time.monotonic() < give_up:
