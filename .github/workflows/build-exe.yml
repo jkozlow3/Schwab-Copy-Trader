@@ -33,6 +33,7 @@ jobs:
           # Debug mode with no keys: copy_trade.exe stops at the Schwab login prompt
           sed -e "s/^HOSTING_ENV.*/HOSTING_ENV = 'cloud'/" -e "s/^COMPOSER_API_KEY.*/COMPOSER_API_KEY = 'not-a-real-key'/" \
               -e "s/^COMPOSER_API_SECRET.*/COMPOSER_API_SECRET = 'not-a-real-secret'/" \
+              -e "s/^SCHWAB_API_KEY.*/SCHWAB_API_KEY = 'new-spelling'/" \
               -e "s/^ACCOUNT_1_NUMBER.*/ACCOUNT_1_NUMBER = '11112222'/" -e "s/^ACCOUNT_1_TRADE_WITH.*/ACCOUNT_1_TRADE_WITH = 45/" \
               -e "s/^ACCOUNT_2_ENABLED.*/ACCOUNT_2_ENABLED = 'true'/" ../example.env > .env
           # It keeps retrying until the market closes, so stop it after a minute
@@ -40,15 +41,17 @@ jobs:
           cat copy_trade.txt
           grep -q "Mode: debug" copy_trade.txt
           grep -q "api.schwabapi.com/v1/oauth/authorize" copy_trade.txt
+          grep -q "client_id=new-spelling" copy_trade.txt
           grep -qF 'My first account (ending 2222): trades with 45%, padding $100.00' copy_trade.txt
           grep -q "My second account: SKIPPED - ACCOUNT_2_NUMBER is missing" copy_trade.txt
-          # A .env from before the account sections, with SCHWAB_ACCOUNT_NUMS
-          mkdir old && (cd old && grep -v "^ACCOUNT_\|^RETRY_WAIT\|^SOURCE_RETRIES" ../.env > .env
+          # A .env from before the account sections, with SCHWAB_ACCOUNT_NUMS and the keys misspelled
+          mkdir old && (cd old && grep -v "^ACCOUNT_\|^RETRY_WAIT\|^SOURCE_RETRIES" ../.env |
+              sed -e "s/^SCHWAB_API_KEY.*/SCWAHB_API_KEY = 'old-spelling'/" -e "s/^SCHWAB_SECRET_KEY/SCWAHB_SECRET_KEY/" > .env
             printf "SCHWAB_ACCOUNT_NUMS = '11112222,33334444'\nTRADE_WITH = 100\nPADDING = 100.00\n" >> .env
             timeout 60 ../../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true
             cat copy_trade.txt
             grep -qF 'Account ending 4444: trades with 100%, padding $100.00' copy_trade.txt
-            grep -q "api.schwabapi.com/v1/oauth/authorize" copy_trade.txt)
+            grep -q "client_id=old-spelling" copy_trade.txt)
           # A mistake in a global setting is reported
           mkdir wrong && (cd wrong && sed "s/^PERIOD.*/PERIOD = 'sixty'/" ../.env > .env
             ../../dist/copy_trade.exe < /dev/null > copy_trade.txt 2>&1 || true
