@@ -16,7 +16,7 @@ import re
 
 SECTION_SETTING = re.compile(r"ACCOUNT_(\d+)_(NAME|NUMBER|ENABLED|TRADE_WITH|PADDING)")
 # A section setting that isn't spelled as above, such as ACCOUNT2_NUMBER
-MISSPELLED_SETTING = re.compile(r"A.*_(NUMBER|ENABLED|TRADE_WITH|PADDING)")
+MISSPELLED_SETTING = re.compile(r"(A.*)_(NUMBER|ENABLED|TRADE_WITH|PADDING)")
 
 
 @dataclass(frozen=True)
@@ -112,9 +112,9 @@ def _from_sections(settings: Mapping[str, str], keys_in_file: List[str]) -> Acco
         if number not in numbers_seen:
             result.problems.append((f"Account ending {number[-4:]}",
                                     "it is in SCHWAB_ACCOUNT_NUMS but has no ACCOUNT section in the .env"))
-    for key in keys_in_file:
-        if MISSPELLED_SETTING.fullmatch(key) and not SECTION_SETTING.fullmatch(key):
-            result.problems.append((key, "this setting in the .env isn't spelled like ACCOUNT_1_NUMBER"))
+    misspelled = [MISSPELLED_SETTING.fullmatch(key) for key in keys_in_file if not SECTION_SETTING.fullmatch(key)]
+    for name in dict.fromkeys(match[1] for match in misspelled if match):
+        result.problems.append((name, "settings in the .env must start like ACCOUNT_1_"))
     return result
 
 

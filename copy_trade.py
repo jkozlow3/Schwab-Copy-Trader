@@ -1,34 +1,41 @@
-from accounts import read_accounts
-from holdings_source import check_for_change, get_percentages, save_changes
-from logger_config import setup_logger
-from market_hours import MarketHours
-from schwab_api import MODE, Modes, schwab_client
-from report import send_no_trades_report, send_report, send_trade_report
+from emailer import send_email
 from dotenv import load_dotenv
-from copy import deepcopy
 import multiprocess
 import threading
 import time
 import sys
 import os
 
-__version__ = "2026.12.25"
+try:
+    from accounts import read_accounts
+    from holdings_source import check_for_change, get_percentages, save_changes
+    from logger_config import setup_logger
+    from market_hours import MarketHours
+    from schwab_api import MODE, Modes, schwab_client
+    from trading import copy_to_accounts
+    from report import send_no_trades_report, send_report, send_trade_report
+
+    # Load environment variables from .env file
+    load_dotenv()
+
+    # --------------------------------------
+    # How often we want to check for changes
+    PERIOD = int(os.getenv('PERIOD'))
+    # How long we want to wait after changes are detected
+    CHANGE_WAIT = int(os.getenv('CHANGE_WAIT'))
+    # Do we want to automatically shut off the script after a certain time?
+    QUIT_AFTER_TRADE = True if os.getenv('QUIT_AFTER_TRADE').lower() == "true" else False
+    # --------------------------------------
+except Exception as e:
+    # Without this, a mistake in a global setting would close the window without a word
+    print(f"Could not start, please check the global settings in the .env: {e!r}")
+    send_email("Copy Trader: FAILURE - could not start", "The copy trader could not start, so no orders were sent.\n"
+               f"Please check the global settings in the .env.\n\nError: {e!r}")
+    sys.exit(1)
+
+__version__ = "2026.12.26"
 
 logger = setup_logger('copy_trade', 'logs/copy_trade.log')
-
-# Load environment variables from .env file
-load_dotenv()
-
-# --------------------------------------
-# How often we want to check for changes
-PERIOD = int(os.getenv('PERIOD'))
-# How many times we want to retry actions
-RETRY = int(os.getenv('RETRY'))
-# How long we want to wait after changes are detected
-CHANGE_WAIT = int(os.getenv('CHANGE_WAIT'))
-# Do we want to automatically shut off the script after a certain time?
-QUIT_AFTER_TRADE = True if os.getenv('QUIT_AFTER_TRADE').lower() == "true" else False
-# --------------------------------------
 
 # How many seconds a sign-in may take when the market has already closed
 LATE_SIGN_IN_SECONDS = 15 * 60
@@ -142,47 +149,17 @@ def main():
             error = str(e) or repr(e)
 
         if todays_perctanges is not None:
-            success = False
             # Error per account, None when there was none
-            results = {}
-            for account in settings.accounts:
-                account_num = account.number
-                if account_num in failed_account:
-                    logger.error(f"Account Num: {account_num} is in being skipped due to failure")
-                    results[account_num] = "skipped because it failed earlier"
-                    continue
-                try:
-                    print(f"Buying Tickers in Account Num: {account_num}")
-                    schwab_conn.buy_tickers_for_the_day(account_num, schwab_conn.breakdown_account_by_quotes(account, deepcopy(todays_perctanges["percentages"])))
-                    success = True
-                    results[account_num] = None
-                except Exception as e:
-                    logger.error(f"Account Num: {account_num} Error: {e}")
-                    print(f"Account Num: {account_num} Error: {e}")
-                    results[account_num] = str(e) or repr(e)
-                    if "Account has to low of a balance" in str(e):
-                        failed_account.add(account_num)
-                        continue
-                    
-                    # Lets retry the action RETRY times
-                    for i in range(RETRY):
-                        try:
-                            schwab_conn.buy_tickers_for_the_day(account_num, schwab_conn.breakdown_account_by_quotes(account, deepcopy(todays_perctanges["percentages"])))
-                            success = True
-                            results[account_num] = None
-                            break
-                        except Exception as e:
-                            logger.error(f"Account Num: {account_num} Error: {e}")
-                            print(f"Account Num: {account_num} Error: {e}")
-                            results[account_num] = str(e) or repr(e)
-                            time.sleep(PERIOD)
-                        
-                        failed_account.add(account_num)
+            results = {account.number: "skipped because it failed earlier" for account in settings.accounts}
+            results.update(copy_to_accounts(schwab_conn, [account for account in settings.accounts
+                                                          if account.number not in failed_account],
+                                            todays_perctanges["percentages"]))
+            failed_account.update(number for number, error in results.items() if error)
             
             # Record the changes locally for tomorrow. Debug mode didn't trade, so the change is still open.
             if MODE is Modes.LIVE:
                 save_changes(todays_perctanges)
-            if success:
+            if None in results.values():
                 logger.info("\n=== Trades Executed ===\n")
                 print("Trades Executed")
             all_good = send_trade_report(schwab_conn, settings, results, todays_perctanges["source"])

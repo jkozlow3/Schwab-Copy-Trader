@@ -6,6 +6,7 @@ from logger_config import setup_logger
 from dotenv import load_dotenv
 from typing import Dict, Any
 from pprint import pformat
+import threading
 import time
 import yaml
 import os
@@ -23,6 +24,32 @@ SOURCE_RETRIES = int(os.getenv("SOURCE_RETRIES") or 1)
 # How long we want to wait before each of those tries
 BACKUP_FAILOVER_SECONDS = int(os.getenv("BACKUP_FAILOVER_SECONDS") or 10)
 
+# The longest one try of TRADE_SOURCE may take, so that a hanging connection can't use up the time before the close
+READ_LIMIT_SECONDS = 10
+
+def read_with_limit(src: str) -> Dict[str, Any]:
+    """read_source, but raises if there is no complete answer within READ_LIMIT_SECONDS"""
+    answer: Dict[str, Any] = {}
+
+    def read():
+        try:
+            answer["holdings"] = read_source(src)
+        except Exception as e:
+            answer["error"] = e
+
+    started = time.monotonic()
+    # A daemon, so that a read that never ends can't keep the program open
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(READ_LIMIT_SECONDS)
+    if "error" in answer:
+        raise answer["error"]
+    if "holdings" not in answer:
+        raise TimeoutError(f"no answer within {READ_LIMIT_SECONDS} seconds")
+    logger.info(f"{src.title()} answered in {time.monotonic() - started:.1f} seconds")
+    print(f"{src.title()} answered in {time.monotonic() - started:.1f} seconds")
+    return answer["holdings"]
+
 def get_percentages() -> Dict[str, Any]:
     """Return the holdings of TRADE_SOURCE, or of BACKUP_TRADE_SOURCE if every try fails.
 
@@ -32,7 +59,7 @@ def get_percentages() -> Dict[str, Any]:
     tries_left = SOURCE_RETRIES
     while True:
         try:
-            return {**read_source(src), "source": src}
+            return {**read_with_limit(src), "source": src}
         except Exception as e:
             source_error = e
         if tries_left <= 0:

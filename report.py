@@ -27,14 +27,14 @@ def send_report(headline: str, body: str) -> None:
     send_email(subject, body)
 
 
-def wait_for_fills(schwab_conn, accounts) -> None:
+def wait_for_fills(schwab_conn) -> None:
     """Follow the orders until they are filled or refused. Never sends or cancels anything."""
-    open_accounts = list(accounts)
+    open_accounts = list(schwab_conn.sent_orders)
     end = time.monotonic() + CONFIRM_SECONDS
     while open_accounts and time.monotonic() < end:
         for account_num in list(open_accounts):
             try:
-                if schwab_conn.confirm_orders(account_num):
+                if schwab_conn.confirm_orders(schwab_conn.sent_orders[account_num]):
                     open_accounts.remove(account_num)
             except Exception as e:
                 logger.error(f"Could not check the orders of account {account_num}: {e!r}")
@@ -52,14 +52,16 @@ def send_trade_report(schwab_conn, settings, results: dict, source: str) -> bool
     Returns:
         bool: True if every account succeeded
     """
-    wait_for_fills(schwab_conn, results)
+    if MODE is Modes.LIVE:
+        wait_for_fills(schwab_conn)
 
     failures = len(settings.problems)
     lines = [f"Copied from: {source.title()}"]
     for account in settings.accounts:
         error = results[account.number]
         orders = schwab_conn.sent_orders.pop(account.number, [])
-        if not error and any(order["status"] != "FILLED" for order in orders if not order["retried"]):
+        if (not error and MODE is Modes.LIVE
+                and any(order["status"] != "FILLED" for order in orders if not order["retried"])):
             error = "not every order was filled"
         failures += bool(error)
         lines += ["", f"{account.label}: " + (f"FAILURE - {error}" if error else "SUCCESS")]
@@ -67,7 +69,7 @@ def send_trade_report(schwab_conn, settings, results: dict, source: str) -> bool
             status = order["status"].lower() if order["status"].isupper() else order["status"]
             lines.append(f"  {order['side']} {order['quantity']} {order['ticker']}: {status}"
                          + (" (earlier attempt)" if order["retried"] else ""))
-        if not orders and not error and MODE is Modes.LIVE:
+        if not orders and not error:
             lines.append("  Already matched the source, no orders were needed")
     lines += _settings_lines(settings)
 
