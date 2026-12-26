@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from composer_api import SymphonyNotFound, get_composer_percentages
+from composer_api import SOURCE_TIMEOUT, SymphonyNotFound, get_composer_percentages
 from alpaca_api import get_alpaca_percentages 
 from logger_config import setup_logger
 from dotenv import load_dotenv
@@ -21,14 +21,12 @@ QUIT_AFTER_TRADE = os.getenv("QUIT_AFTER_TRADE", "").lower() == "true"
 BACKUP_TRADE_SOURCE = os.getenv("BACKUP_TRADE_SOURCE", "").lower().strip() if QUIT_AFTER_TRADE else ""
 # How many more times we want to try TRADE_SOURCE before using the backup
 SOURCE_RETRIES = int(os.getenv("SOURCE_RETRIES") or 1)
-# How long we want to wait before each of those tries
-BACKUP_FAILOVER_SECONDS = int(os.getenv("BACKUP_FAILOVER_SECONDS") or 10)
-
-# The longest one try of TRADE_SOURCE may take, so that a hanging connection can't use up the time before the close
-READ_LIMIT_SECONDS = 10
+# How long we want to wait before each of those tries. BACKUP_FAILOVER_SECONDS is its name in an older .env.
+SOURCE_RETRY_WAIT = int(os.getenv("SOURCE_RETRY_WAIT") or os.getenv("BACKUP_FAILOVER_SECONDS") or 10)
 
 def read_with_limit(src: str) -> Dict[str, Any]:
-    """read_source, but raises if there is no complete answer within READ_LIMIT_SECONDS"""
+    """read_source, but raises if there is no complete answer within SOURCE_TIMEOUT seconds.
+    So a hanging connection can't use up the time before the close."""
     answer: Dict[str, Any] = {}
 
     def read():
@@ -41,11 +39,11 @@ def read_with_limit(src: str) -> Dict[str, Any]:
     # A daemon, so that a read that never ends can't keep the program open
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
-    reader.join(READ_LIMIT_SECONDS)
+    reader.join(SOURCE_TIMEOUT)
     if "error" in answer:
         raise answer["error"]
     if "holdings" not in answer:
-        raise TimeoutError(f"no answer within {READ_LIMIT_SECONDS} seconds")
+        raise TimeoutError(f"no answer within {SOURCE_TIMEOUT:g} seconds")
     logger.info(f"{src.title()} answered in {time.monotonic() - started:.1f} seconds")
     print(f"{src.title()} answered in {time.monotonic() - started:.1f} seconds")
     return answer["holdings"]
@@ -68,9 +66,9 @@ def get_percentages() -> Dict[str, Any]:
         if tries_left <= 0:
             break
         tries_left -= 1
-        logger.error(f"Could not read {src}, trying again in {BACKUP_FAILOVER_SECONDS} seconds: {source_error}")
-        print(f"Could not read {src}, trying again in {BACKUP_FAILOVER_SECONDS} seconds: {source_error}")
-        time.sleep(BACKUP_FAILOVER_SECONDS)
+        logger.error(f"Could not read {src}, trying again in {SOURCE_RETRY_WAIT} seconds: {source_error}")
+        print(f"Could not read {src}, trying again in {SOURCE_RETRY_WAIT} seconds: {source_error}")
+        time.sleep(SOURCE_RETRY_WAIT)
 
     error = f"{src.title()} could not be read: {source_error}"
     logger.error(error)

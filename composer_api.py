@@ -15,6 +15,8 @@ COMPOSER_API_BASE    = "https://api.composer.trade/api/v0.1"
 COMPOSER_API_KEY     = os.getenv("COMPOSER_API_KEY", "").strip()
 COMPOSER_API_SECRET  = os.getenv("COMPOSER_API_SECRET", "").strip()  # the token string after "Bearer "
 COMPOSER_ACCOUNT_NUM = os.getenv("COMPOSER_ACCOUNT_NUM", "").strip()
+# How many seconds one try of reading the source may take
+SOURCE_TIMEOUT       = float(os.getenv("SOURCE_TIMEOUT") or 10)
 # Only copy these symphonies, split on ",". Empty copies every symphony in the account.
 COMPOSER_SYMPHONY_IDS = [i.strip() for i in os.getenv("COMPOSER_SYMPHONY_IDS", "").split(",") if i.strip()]
 
@@ -36,7 +38,7 @@ def _get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             "Authorization": f"Bearer {COMPOSER_API_SECRET}",
             "accept": "application/json",
         }
-    with httpx.Client(timeout=10.0) as client:
+    with httpx.Client(timeout=SOURCE_TIMEOUT) as client:
         resp = client.get(url, headers=headers)
         if resp.status_code >= 400:
             raise RuntimeError(f"Composer GET {path} failed: {resp.status_code} {resp.text[:300]}")
